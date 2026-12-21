@@ -11,11 +11,19 @@ use core_foundation::{
 };
 use serde_json::{json, Value};
 use std::{
+    cell::RefCell,
     net::{TcpListener, UdpSocket},
     time::{Duration, Instant},
 };
 const PORT: u16 = 16553;
 const LISTEN: &str = "127.0.0.1:16553";
+
+thread_local! {
+    /// Upstreams baked by the most recent `configure` on this thread. Runtime
+    /// preparation drains it right after generation; preview generations on
+    /// other threads must never leak into the active runtime snapshot.
+    static GENERATED_UPSTREAMS: RefCell<Option<Vec<String>>> = RefCell::new(None);
+}
 #[link(name = "SystemConfiguration", kind = "framework")]
 unsafe extern "C" {
     static kSCDynamicStoreUseSessionKeys: CFTypeRef;
@@ -30,16 +38,26 @@ unsafe extern "C" {
     fn SCDynamicStoreRemoveValue(store: CFTypeRef, key: CFTypeRef) -> u8;
 }
 fn upstreams(text: &str) -> Result<Vec<String>, String> {
-    for block in text.split("resolver #").skip(1) {
-        if block
-            .lines()
-            .any(|s| s.trim_start().starts_with("domain ") || s.contains("flags    : Scoped"))
-        {
+    // Only the primary "DNS configuration" section describes the active
+    // network. The trailing "DNS configuration (for scoped queries)" section
+    // repeats the link resolvers under Scoped flags and must not be considered.
+    let primary = text
+        .split("DNS configuration (for scoped queries)")
+        .next()
+        .unwrap_or(text);
+    for block in primary.split("resolver #").skip(1) {
+        if block_is_special(block) {
             continue;
         }
         let port = block
             .lines()
-            .find_map(|s| s.trim().strip_prefix("port     : "))
+            .find_map(|line| {
+                let trimmed = line.trim();
+                trimmed
+                    .strip_prefix("port")
+                    .and_then(|rest| rest.split_once(':'))
+                    .map(|(_, value)| value.trim())
+            })
             .unwrap_or("53");
         if port != "53" {
             continue;
@@ -67,6 +85,26 @@ fn upstreams(text: &str) -> Result<Vec<String>, String> {
     }
     Err("No existing system DNS resolver is available for TUN".into())
 }
+
+/// Scoped/supplemental/match-domain blocks belong to other services (a VPN
+/// client's corporate resolver, Pingu's own listener, mDNS) and must never
+/// replace the link's primary upstream.
+fn block_is_special(block: &str) -> bool {
+    block.lines().any(|line| {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("domain ") {
+            return true;
+        }
+        let Some(rest) = trimmed.strip_prefix("flags") else {
+            return false;
+        };
+        let flags = rest.split_once(':').map(|(_, value)| value).unwrap_or(rest);
+        flags
+            .split([',', ' '])
+            .map(str::trim)
+            .any(|token| token.eq_ignore_ascii_case("Scoped") || token.eq_ignore_ascii_case("Supplemental"))
+    })
+}
 fn replace_system(value: &mut Value, servers: &[String]) {
     if let Some(items) = value.as_array_mut() {
         let mut replaced = Vec::new();
@@ -82,7 +120,7 @@ fn replace_system(value: &mut Value, servers: &[String]) {
         *value = json!(servers);
     }
 }
-fn configure_with_servers(value: &mut Value, servers: &[String]) {
+pub(super) fn configure_with_servers(value: &mut Value, servers: &[String]) {
     let dns = &mut value["dns"];
     dns["enable"] = json!(true);
     dns["listen"] = json!(LISTEN);
@@ -144,9 +182,14 @@ fn configure_with_servers(value: &mut Value, servers: &[String]) {
         dns.as_object_mut().unwrap().remove("fallback");
     }
 }
-pub(super) fn configure(value: &mut Value) -> Result<(), String> {
+/// Current system DNS upstreams as Mihomo server URLs. Runs `scutil --dns`
+/// each call so a network change is observed instead of a connect-time snapshot.
+pub(crate) fn system_upstreams() -> Result<Vec<String>, String> {
+    #[cfg(test)]
+    // Keep generated configs deterministic in unit tests.
+    return Ok(vec!["udp://127.0.0.1:53".to_owned()]);
     #[cfg(not(test))]
-    let servers = {
+    {
         let output = std::process::Command::new("/usr/sbin/scutil")
             .arg("--dns")
             .output()
@@ -154,10 +197,21 @@ pub(super) fn configure(value: &mut Value) -> Result<(), String> {
         if !output.status.success() {
             return Err("Cannot read the current system DNS configuration".into());
         }
-        upstreams(&String::from_utf8_lossy(&output.stdout))?
-    };
-    #[cfg(test)]
-    let servers = vec!["udp://127.0.0.1:53".to_owned()];
+        upstreams(&String::from_utf8_lossy(&output.stdout))
+    }
+}
+
+/// Drain the upstreams `configure` baked into the config generated on this
+/// thread. Returns None for system mode or generations without TUN DNS.
+pub(crate) fn take_generated_upstreams() -> Option<Vec<String>> {
+    GENERATED_UPSTREAMS.with(|cell| cell.borrow_mut().take())
+}
+
+pub(super) fn configure(value: &mut Value) -> Result<(), String> {
+    let servers = system_upstreams()?;
+    GENERATED_UPSTREAMS.with(|cell| {
+        *cell.borrow_mut() = Some(servers.clone());
+    });
     configure_with_servers(value, &servers);
     Ok(())
 }

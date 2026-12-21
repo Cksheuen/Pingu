@@ -1,5 +1,7 @@
 use super::*;
 use crate::mihomo::config_gen::{Rule, RuleGroup};
+use std::sync::Arc;
+use std::time::Instant;
 
 // These are the only tests that change the registry. Serialize them and restore
 // the caller's value even on failure; never leak test configuration to a peer.
@@ -548,28 +550,254 @@ fn rejected_generation_removes_only_its_fresh_owned_directory() {
     assert_eq!(std::fs::read(persisted).unwrap(), b"persisted");
 }
 
-#[test]
-fn startup_checks_retry_a_listening_but_unready_core() {
-    let mut attempts = 0;
-    let checks = retry_startup_check(Duration::from_secs(1), Duration::ZERO, |_| {
-        attempts += 1;
-        if attempts < 3 {
-            Err("Provider initialization has not finished".into())
-        } else {
-            Ok(content_checks_for_egress("192.0.2.1".into()))
-        }
-    }).unwrap();
-    assert_eq!(attempts, 3);
-    assert_eq!(checks[0].observed_ip.as_deref(), Some("192.0.2.1"));
+// ---------------------------------------------------------------------------
+// Per-probe independent startup verification (round 3 connect fix)
+// ---------------------------------------------------------------------------
+
+fn always_ok_ip(ip: &'static str) -> impl Fn(Duration) -> Result<String, String> + Send + Sync {
+    move |_timeout| Ok(ip.to_string())
 }
 
 #[test]
-fn startup_checks_fail_closed_when_no_attempt_is_ready() {
-    let result: Result<(), String> = retry_startup_check(
-        Duration::from_secs(1), Duration::from_secs(2),
-        |_| Err("Provider initialization failed".into()),
+fn startup_verify_keeps_successful_probes_and_retries_only_failing_ones() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let egress_calls = Arc::new(AtomicUsize::new(0));
+    let cloudflare_calls = Arc::new(AtomicUsize::new(0));
+    let google_calls = Arc::new(AtomicUsize::new(0));
+
+    let egress_counted = {
+        let calls = egress_calls.clone();
+        move |_: Duration| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok("192.0.2.10".to_string())
+        }
+    };
+    let cloudflare_counted = {
+        let calls = cloudflare_calls.clone();
+        move |_: Duration| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok("192.0.2.10".to_string())
+        }
+    };
+    let google_counted = {
+        let calls = google_calls.clone();
+        move |_: Duration| -> Result<u16, String> {
+            let attempt = calls.fetch_add(1, Ordering::SeqCst) + 1;
+            if attempt < 3 {
+                Err("Google content check failed: dial deadline exceeded".to_string())
+            } else {
+                Ok(204)
+            }
+        }
+    };
+
+    let report = run_startup_verification(
+        Duration::from_secs(30),
+        Duration::ZERO,
+        Duration::from_secs(5),
+        Duration::from_secs(8),
+        &|| false,
+        egress_counted,
+        cloudflare_counted,
+        google_counted,
+    )
+    .expect("egress/Cloudflare kept and Google recovers on attempt 3");
+
+    assert_eq!(
+        report.attempts,
+        VerifyAttemptCounts {
+            egress: 1,
+            cloudflare: 1,
+            google: 3,
+        }
     );
-    assert_eq!(result.unwrap_err(), "Provider initialization failed");
+    assert_eq!(egress_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(cloudflare_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(google_calls.load(Ordering::SeqCst), 3);
+    assert_eq!(report.checks, content_checks_for_egress("192.0.2.10".to_string()));
+}
+
+#[test]
+fn startup_verify_uses_five_second_first_timeout_eight_later_and_clamps_to_budget() {
+    use std::sync::Mutex;
+    let recorded = Arc::new(Mutex::new(Vec::<Duration>::new()));
+
+    // Generous budget: the first attempt sees the 5 s cap, later attempts 8 s.
+    let recorded_for_caps = recorded.clone();
+    let report = run_startup_verification(
+        Duration::from_secs(10),
+        Duration::ZERO,
+        Duration::from_secs(5),
+        Duration::from_secs(8),
+        &|| false,
+        move |timeout| {
+            recorded_for_caps.lock().unwrap().push(timeout);
+            let attempts = recorded_for_caps.lock().unwrap().len();
+            if attempts < 3 {
+                Err("not ready".to_string())
+            } else {
+                Ok("192.0.2.1".to_string())
+            }
+        },
+        always_ok_ip("192.0.2.1"),
+        |_| Ok(204),
+    )
+    .unwrap();
+    assert_eq!(report.attempts.egress, 3);
+    let caps = recorded.lock().unwrap().clone();
+    assert_eq!(caps[0], Duration::from_secs(5));
+    assert_eq!(caps[1], Duration::from_secs(8));
+    assert_eq!(caps[2], Duration::from_secs(8));
+
+    // Short budget: every attempt timeout is clamped to the remaining budget.
+    recorded.lock().unwrap().clear();
+    let short_recorded = recorded.clone();
+    let short = run_startup_verification(
+        Duration::from_millis(300),
+        Duration::from_millis(10),
+        Duration::from_secs(5),
+        Duration::from_secs(8),
+        &|| false,
+        move |timeout| {
+            short_recorded.lock().unwrap().push(timeout);
+            Err("egress down".to_string())
+        },
+        always_ok_ip("192.0.2.1"),
+        |_| Ok(204),
+    );
+    assert!(short.is_err());
+    let clamped = recorded.lock().unwrap().clone();
+    assert!(!clamped.is_empty());
+    for timeout in &clamped {
+        assert!(
+            *timeout <= Duration::from_millis(300),
+            "attempt timeout {timeout:?} exceeds remaining budget"
+        );
+    }
+    assert!(clamped[0] >= Duration::from_millis(250));
+}
+
+#[test]
+fn startup_verify_deadline_returns_egress_error_within_deadline_plus_interval() {
+    let started = Instant::now();
+    let failure = run_startup_verification(
+        Duration::from_millis(300),
+        Duration::from_millis(250),
+        Duration::from_secs(5),
+        Duration::from_secs(8),
+        &|| false,
+        |_| Err("egress probe down".to_string()),
+        |_| Err("cloudflare probe down".to_string()),
+        |_| Err("google probe down".to_string()),
+    )
+    .expect_err("all probes failing must fail");
+    let elapsed = started.elapsed();
+
+    assert_eq!(failure.message, "egress probe down");
+    assert!(!failure.cancelled);
+    assert!(
+        elapsed < Duration::from_millis(300 + 250 + 150),
+        "verify overran deadline + one interval + epsilon: {elapsed:?}"
+    );
+}
+
+#[test]
+fn startup_verify_zero_budget_reports_the_generic_timeout() {
+    let failure = run_startup_verification(
+        Duration::ZERO,
+        Duration::from_millis(250),
+        Duration::from_secs(5),
+        Duration::from_secs(8),
+        &|| false,
+        |_| Err("egress probe down".to_string()),
+        |_| Err("cloudflare probe down".to_string()),
+        |_| Err("google probe down".to_string()),
+    )
+    .expect_err("a budget that never starts an attempt must time out");
+
+    assert_eq!(failure.message, "Proxy startup verification timed out");
+    assert_eq!(failure.attempts, VerifyAttemptCounts::default());
+}
+
+#[test]
+fn startup_verify_retries_non_204_google_status_until_204() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let google_calls = Arc::new(AtomicUsize::new(0));
+    let counted = google_calls.clone();
+
+    let report = run_startup_verification(
+        Duration::from_secs(5),
+        Duration::ZERO,
+        Duration::from_secs(5),
+        Duration::from_secs(8),
+        &|| false,
+        always_ok_ip("192.0.2.10"),
+        always_ok_ip("192.0.2.10"),
+        move |_timeout| {
+            let attempt = counted.fetch_add(1, Ordering::SeqCst) + 1;
+            Ok(if attempt == 1 { 200 } else { 204 })
+        },
+    )
+    .expect("non-204 is retried and the second attempt passes");
+
+    assert_eq!(report.attempts.google, 2);
+    assert_eq!(google_calls.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn startup_verify_deadline_reports_non_204_google_message() {
+    let failure = run_startup_verification(
+        Duration::from_millis(300),
+        Duration::from_millis(10),
+        Duration::from_secs(5),
+        Duration::from_secs(8),
+        &|| false,
+        always_ok_ip("192.0.2.10"),
+        always_ok_ip("192.0.2.10"),
+        |_| Ok(500),
+    )
+    .expect_err("HTTP 500 from generate_204 must keep failing");
+
+    assert_eq!(
+        failure.message,
+        "Google content check returned HTTP 500 instead of 204"
+    );
+    assert!(failure.attempts.google >= 1);
+}
+
+#[test]
+fn startup_verify_cancels_during_backoff_within_200_ms() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let cancel_for_thread = cancelled.clone();
+    // Flip while the first 50 ms backoff slice is sleeping, so the next poll
+    // observes it. The short delay keeps the measured latency far below the
+    // 200 ms bound even when the parallel test pool is heavily scheduled.
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(25));
+        cancel_for_thread.store(true, Ordering::SeqCst);
+    });
+
+    let started = Instant::now();
+    let failure = run_startup_verification(
+        Duration::from_secs(30),
+        Duration::from_millis(250),
+        Duration::from_secs(5),
+        Duration::from_secs(8),
+        &|| cancelled.load(Ordering::SeqCst),
+        |_| Err("egress still dialing".to_string()),
+        |_| Err("cloudflare still dialing".to_string()),
+        |_| Err("google still dialing".to_string()),
+    )
+    .expect_err("cancellation must fail the verify");
+    let elapsed = started.elapsed();
+
+    assert_eq!(failure.message, "Connect cancelled");
+    assert!(failure.cancelled);
+    assert!(
+        elapsed < Duration::from_millis(200),
+        "cancellation took too long: {elapsed:?}"
+    );
 }
 
 #[test]

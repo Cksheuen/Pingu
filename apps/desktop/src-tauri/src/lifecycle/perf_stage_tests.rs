@@ -60,6 +60,8 @@ fn launch() -> RuntimeLaunch {
         group_name: "A".into(),
         clash_api_port: 59091,
         listen_port: 52081,
+        tun_dns_upstreams: None,
+        fake_ip_continuity: false,
     }
 }
 
@@ -168,4 +170,35 @@ fn preflight_context_refuses_without_a_live_core() {
     let operation = state.operation_lock.lock().unwrap();
     assert!(state.preflight_context(&operation).is_none());
     state.traffic.detach();
+}
+
+#[test]
+fn failed_connect_still_writes_the_timing_line() {
+    let (app_state, state) = empty_state();
+    // An enabled but unconfigured chain fails inside prepare_gate before any
+    // runtime directory or core process is touched.
+    app_state
+        .config
+        .lock()
+        .unwrap()
+        .proxy_chain
+        .enabled = true;
+
+    let error = connect_core(&app_state, &state).unwrap_err();
+    assert!(error.contains("Choose an entry node"), "got: {error}");
+
+    let logs = state.get_logs();
+    assert!(
+        logs.iter()
+            .any(|entry| entry.message.contains("Connect timing (ms):")),
+        "every connect attempt, including a failure, must log the timing line: {logs:?}"
+    );
+    assert!(
+        logs.iter().any(|entry| {
+            entry.level == "error"
+                && entry.message.contains("Connect failed:")
+                && entry.message.contains("Choose an entry node")
+        }),
+        "every connect failure must log `Connect failed:` at error level: {logs:?}"
+    );
 }

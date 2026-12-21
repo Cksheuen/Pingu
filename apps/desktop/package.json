@@ -9,6 +9,7 @@
     "preview": "vite preview",
     "test:functional:ts": "pnpm test:frontend",
     "tauri": "node scripts/tauri-cli.mjs",
+    "build:core": "bash scripts/build-mihomo.sh",
     "debug:proxy:status": "cargo run --manifest-path src-tauri/Cargo.toml --bin debug-proxy -- status",
     "debug:proxy:prepare": "bash scripts/debug-proxy-prepare.sh",
     "debug:proxy:start": "bash scripts/debug-proxy-start.sh",

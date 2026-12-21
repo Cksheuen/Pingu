@@ -994,5 +994,30 @@ class MihomoSnapshotTests(unittest.TestCase):
             snap.verify_snapshot(evil)
 
 
+class MeshSnapshotTests(unittest.TestCase):
+    def test_online_backup_includes_committed_wal_and_preserves_private_identity(self):
+        import sqlite3
+        with tempfile.TemporaryDirectory() as folder:
+            source, target = Path(folder)/"source", Path(folder)/"target"
+            target.mkdir()
+            for rel in snap.MESH_FILES:
+                path=source/rel;path.parent.mkdir(parents=True,exist_ok=True);path.write_text("private-test-fixture")
+            db=source/"var/lib/pingu-mesh/db.sqlite"
+            with sqlite3.connect(db) as connection:
+                connection.execute("PRAGMA journal_mode=WAL")
+                connection.execute("PRAGMA wal_autocheckpoint=0")
+                connection.execute("CREATE TABLE peers(id TEXT)")
+                connection.execute("INSERT INTO peers VALUES('committed-peer')")
+                connection.commit()
+                self.assertTrue(Path(str(db)+"-wal").exists())
+                present=[];snap._stage_mesh(source,target,present)
+                with sqlite3.connect(target/"var/lib/pingu-mesh/db.sqlite") as restored:
+                    self.assertEqual(restored.execute("SELECT id FROM peers").fetchone()[0],"committed-peer")
+                self.assertFalse((target/"var/lib/pingu-mesh/db.sqlite-wal").exists())
+                self.assertEqual((target/"var/lib/pingu-mesh/noise_private.key").read_text(),"private-test-fixture")
+                self.assertEqual(stat.S_IMODE((target/"var/lib/pingu-mesh/db.sqlite").stat().st_mode),0o600)
+
+
+
 if __name__ == "__main__":
     unittest.main()

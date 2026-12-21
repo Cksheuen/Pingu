@@ -738,9 +738,17 @@ pub fn try_generate_app_config(
         .iter()
         .map(|s| s.to_string()),
     );
-    for rule in &group.rules {
+    for (index, rule) in group.rules.iter().enumerate() {
         let t = target(&rule.outbound);
         match rule.rule_type.as_str() {
+            "domain_set" => {
+                let payload = crate::storage::domain_rules::normalize(&rule.match_value)?;
+                let key = format!("pingu-domain-list-{index}");
+                rule_providers.insert(key.clone(), json!({
+                    "type": "inline", "behavior": "domain", "payload": payload
+                }));
+                rules.push(format!("RULE-SET,{key},{t}"));
+            }
             "domain" => rules.push(format!("DOMAIN,{},{}", rule.match_value, t)),
             "domain_suffix" => rules.push(format!("DOMAIN-SUFFIX,{},{}", rule.match_value, t)),
             "ip_cidr" => rules.push(format!("IP-CIDR,{},{}", rule.match_value, t)),
@@ -777,11 +785,64 @@ pub fn try_generate_app_config(
     // Preserve first-match order while avoiding identical imported/local rules.
     let mut seen_rules = std::collections::HashSet::new();
     rules.retain(|rule| seen_rules.insert(rule.clone()));
+    // store-fake-ip stays false in app-generated configs: the pinned core
+    // flushes a persistent pool on every reload. The root helper enables it
+    // together with its stable /private/var/db/com.pingu.network cache.db.
     let mut value = json!({"mixed-port":port,"allow-lan":false,"bind-address":"127.0.0.1","mode":"rule","log-level":"info","ipv6":false,"external-controller":format!("127.0.0.1:{api}"),"secret":super::controller::secret(),"profile":{"store-selected":false,"store-fake-ip":false},"find-process-mode":"strict","dns":dns,"proxies":proxies,"proxy-groups":groups,"proxy-providers":proxy_providers,"rule-providers":rule_providers,"rules":rules});
     crate::chain::apply(config, &mut value)?;
     crate::egress::apply(config, &mut value)?;
+    protect_subscription_dns(config, &mut value);
     crate::system::tun::configure(config.network_mode, &mut value)?;
     Ok(value)
+}
+// Subscription/enrollment fetches reject non-public DNS answers. Keep those
+// authorities out of our own Fake-IP pool without relaxing that boundary.
+fn protect_subscription_dns(config: &crate::storage::app_config::AppConfig, value: &mut Value) {
+    let hosts: std::collections::BTreeSet<String> = config.subscriptions.iter()
+        .filter(|s| s.enabled)
+        .filter_map(|s| url::Url::parse(&s.input).ok())
+        .filter(|u| matches!(u.scheme(), "http" | "https"))
+        .filter_map(|u| match u.host() { Some(url::Host::Domain(h)) => Some(h.to_owned()), _ => None })
+        .collect();
+    if hosts.is_empty() { return; }
+    let mode = value["dns"]["fake-ip-filter-mode"].as_str().unwrap_or("blacklist").to_owned();
+    let mut filters = value["dns"]["fake-ip-filter"].as_array().cloned().unwrap_or_else(||
+        vec![json!("dns.msftnsci.com"), json!("www.msftnsci.com"), json!("www.msftconnecttest.com")]);
+    if mode == "blacklist" {
+        for host in hosts { if !filters.contains(&json!(host)) { filters.push(json!(host)); } }
+    } else {
+        let mut rules: Vec<Value> = hosts.iter().map(|h| json!(format!("DOMAIN,{h},real-ip"))).collect();
+        if mode == "whitelist" {
+            // Preserve wildcard/domain-set semantics via an inline domain provider.
+            let mut domains = Vec::new();
+            for filter in &filters {
+                let Some(filter) = filter.as_str() else { continue; };
+                let (kind, items) = if filter.to_ascii_lowercase().starts_with("geosite:") {
+                    ("GEOSITE", Some(&filter[8..]))
+                } else if filter.to_ascii_lowercase().starts_with("rule-set:") {
+                    ("RULE-SET", Some(&filter[9..]))
+                } else { ("", None) };
+                if let Some(items) = items {
+                    for item in items.split(':').next().unwrap_or("").split(',') {
+                        rules.push(json!(format!("{kind},{item},fake-ip")));
+                    }
+                } else { domains.push(json!(filter)); }
+            }
+            if !domains.is_empty() {
+                let providers = value["rule-providers"].as_object_mut().unwrap();
+                let mut name = "pingu-subscription-dns-whitelist".to_owned();
+                while providers.contains_key(&name) { name.push('_'); }
+                providers.insert(name.clone(), json!({"type":"inline","behavior":"domain","payload":domains}));
+                rules.push(json!(format!("RULE-SET,{name},fake-ip")));
+            }
+            rules.push(json!("MATCH,real-ip"));
+            value["dns"]["fake-ip-filter-mode"] = json!("rule");
+        } else {
+            rules.extend(filters);
+        }
+        filters = rules;
+    }
+    value["dns"]["fake-ip-filter"] = json!(filters);
 }
 #[cfg(test)]
 mod tests;

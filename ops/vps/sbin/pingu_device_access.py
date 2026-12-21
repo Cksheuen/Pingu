@@ -240,13 +240,6 @@ class ManagementSessions:
                 return ""
             return session[0]
 
-def device_registry() -> DeviceRegistry:
-    global _REGISTRY
-    try:
-        return _REGISTRY
-    except NameError:
-        _REGISTRY = DeviceRegistry()
-        return _REGISTRY
 
 
 def device_token_from_path(path: str) -> str:

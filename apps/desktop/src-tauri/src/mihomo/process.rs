@@ -310,6 +310,24 @@ impl MihomoProcess {
         }
     }
 
+    /// Fake-IP continuity reported by the root worker's handshake for the
+    /// privileged TUN core. Always false for an unprivileged system-proxy core
+    /// or when the worker/helper predates the field.
+    pub fn privileged_fake_ip_continuity(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            self.privileged
+                .lock()
+                .ok()
+                .and_then(|guard| guard.as_ref().map(|process| process.fake_ip_continuity()))
+                .unwrap_or(false)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
+    }
+
     pub fn is_running(&self) -> bool {
         #[cfg(target_os = "macos")]
         if let Ok(guard) = self.privileged.try_lock() {

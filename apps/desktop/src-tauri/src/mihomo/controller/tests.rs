@@ -674,3 +674,14 @@ fn reload_preserves_listeners_by_omitting_force_and_passes_payload() {
     let body: Value = serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
     assert_eq!(body["payload"], "mixed-port: 2080\nrules: [MATCH,DIRECT]");
 }
+
+#[test]
+fn fake_ip_continuity_classifies_pingu_route_builds() {
+    assert!(fake_ip_continuity_from_version("v1.19.31-pingu-route2"));
+    assert!(fake_ip_continuity_from_version("v1.19.31-pingu-route10"));
+    assert!(!fake_ip_continuity_from_version("v1.19.31-pingu-route1"));
+    assert!(!fake_ip_continuity_from_version("v1.19.31-pingu-route0"));
+    assert!(!fake_ip_continuity_from_version("v1.19.31-pingu-route"));
+    assert!(!fake_ip_continuity_from_version("v1.19.31"));
+    assert!(!fake_ip_continuity_from_version("not-a-version"));
+}

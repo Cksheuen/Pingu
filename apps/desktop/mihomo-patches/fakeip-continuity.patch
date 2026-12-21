@@ -1,0 +1,190 @@
+diff --git a/component/fakeip/pool.go b/component/fakeip/pool.go
+--- a/component/fakeip/pool.go
++++ b/component/fakeip/pool.go
+@@ -88,7 +88,27 @@
+ 
+ // CloneFrom clone cache from old pool
+ func (p *Pool) CloneFrom(o *Pool) {
++	// The old pool still serves lookups until the new host mapper is swapped
++	// in (see hub/executor updateDNS); hold its cursor lock for the whole
++	// clone so a concurrent Lookup cannot advance o.offset/o.cycle between
++	// the store copy and the cursor copy, which would make the new pool
++	// re-hand an address the old pool just allocated. The destination pool p
++	// is not reachable from any other goroutine until the swap, so its lock
++	// is not needed here.
++	o.mux.Lock()
++	defer o.mux.Unlock()
++
+ 	o.store.CloneTo(p.store)
++
++	// CloneTo copies the host<->IP mappings but not the allocation cursor.
++	// When the range is unchanged, carry the cursor and cycle flag as well so
++	// the next allocation continues after the highest address in use instead
++	// of restarting at first and evicting a mapping that is still cached. A
++	// different range keeps the freshly initialized cursor.
++	if p.ipnet == o.ipnet {
++		p.offset = o.offset
++		p.cycle = o.cycle
++	}
+ }
+ 
+ func (p *Pool) get(host string) netip.Addr {
+diff --git a/hub/route/configs.go b/hub/route/configs.go
+--- a/hub/route/configs.go
++++ b/hub/route/configs.go
+@@ -405,6 +405,12 @@
+ 		return
+ 	}
+ 
++	// Persist the live fake-IP cursor before parsing the replacement config.
++	// A persistent pool built by Parse restores its offset/cycle from the cache
++	// store; without this checkpoint it sees the first address already in use
++	// and flushes the whole fake-IP bucket, restarting allocation at first.
++	resolver.StoreFakePoolState()
++
+ 	force := r.URL.Query().Get("force") == "true"
+ 	var cfg *config.Config
+ 	var err error
+diff --git a/component/fakeip/pingu_continuity_test.go b/component/fakeip/pingu_continuity_test.go
+new file mode 100644
+--- /dev/null
++++ b/component/fakeip/pingu_continuity_test.go
+@@ -0,0 +1,138 @@
++package fakeip
++
++import (
++	"net/netip"
++	"os"
++	"testing"
++
++	"github.com/stretchr/testify/assert"
++)
++
++// TestPinguCloneFromMemoryCursor reproduces the dnswatch-1216 reload defect:
++// a reload builds a brand-new memory pool and CloneFrom only copied the store,
++// so the allocation cursor restarted at first (198.18.0.4). The next new host
++// therefore received the IP still owned by the first host and evicted it.
++func TestPinguCloneFromMemoryCursor(t *testing.T) {
++	ipnet := netip.MustParsePrefix("198.18.0.0/16")
++
++	oldPool, err := New(Options{IPNet: ipnet, Size: 1000})
++	assert.NoError(t, err)
++
++	aIP := oldPool.Lookup("a.test")
++	bIP := oldPool.Lookup("b.test")
++	assert.Equal(t, netip.MustParseAddr("198.18.0.4"), aIP)
++	assert.Equal(t, netip.MustParseAddr("198.18.0.5"), bIP)
++
++	newPool, err := New(Options{IPNet: ipnet, Size: 1000})
++	assert.NoError(t, err)
++	newPool.CloneFrom(oldPool)
++
++	// The cloned pool must keep every host<->IP mapping.
++	if host, ok := newPool.LookBack(aIP); !ok || host != "a.test" {
++		t.Fatalf("a.test mapping lost after CloneFrom: host=%q ok=%v", host, ok)
++	}
++	if host, ok := newPool.LookBack(bIP); !ok || host != "b.test" {
++		t.Fatalf("b.test mapping lost after CloneFrom: host=%q ok=%v", host, ok)
++	}
++	assert.Equal(t, aIP, newPool.Lookup("a.test"))
++	assert.Equal(t, bIP, newPool.Lookup("b.test"))
++
++	// The next new host must continue after the cursor, not reuse .4.
++	cIP := newPool.Lookup("c.test")
++	assert.Equal(t, netip.MustParseAddr("198.18.0.6"), cIP)
++	assert.NotEqual(t, aIP, cIP)
++	assert.NotEqual(t, bIP, cIP)
++
++	// Old IPs still resolve to their original hosts after c.test was added.
++	if host, ok := newPool.LookBack(aIP); !ok || host != "a.test" {
++		t.Fatalf("a.test mapping evicted by c.test: host=%q ok=%v", host, ok)
++	}
++	if host, ok := newPool.LookBack(bIP); !ok || host != "b.test" {
++		t.Fatalf("b.test mapping evicted by c.test: host=%q ok=%v", host, ok)
++	}
++	if host, ok := newPool.LookBack(cIP); !ok || host != "c.test" {
++		t.Fatalf("c.test mapping missing: host=%q ok=%v", host, ok)
++	}
++}
++
++// TestPinguCloneFromDifferentRange ensures a pool that changes range does not
++// inherit the old cursor; it starts from its own first address.
++func TestPinguCloneFromDifferentRange(t *testing.T) {
++	oldNet := netip.MustParsePrefix("198.18.0.0/16")
++	newNet := netip.MustParsePrefix("10.0.0.0/24")
++
++	oldPool, err := New(Options{IPNet: oldNet, Size: 10})
++	assert.NoError(t, err)
++	oldPool.Lookup("a.test") // 198.18.0.4
++
++	newPool, err := New(Options{IPNet: newNet, Size: 10})
++	assert.NoError(t, err)
++	newPool.CloneFrom(oldPool)
++
++	// The fresh pool keeps its initialized cursor (first.Prev = 10.0.0.3).
++	assert.Equal(t, netip.MustParseAddr("10.0.0.3"), newPool.offset)
++
++	ip := newPool.Lookup("c.test")
++	assert.Equal(t, netip.MustParseAddr("10.0.0.4"), ip)
++}
++
++// TestPinguPersistentCloneFrom mirrors the store-fake-ip reload path:
++// StoreState checkpoints the cursor into bbolt before the replacement pool is
++// parsed; the replacement pool restores that cursor instead of flushing the
++// bucket, and CloneFrom preserves continuity.
++func TestPinguPersistentCloneFrom(t *testing.T) {
++	ipnet := netip.MustParsePrefix("198.18.0.0/16")
++
++	oldPool, tempfile, err := createCachefileStore(Options{IPNet: ipnet})
++	assert.NoError(t, err)
++	defer os.Remove(tempfile)
++
++	aIP := oldPool.Lookup("a.test")
++	bIP := oldPool.Lookup("b.test")
++	assert.Equal(t, netip.MustParseAddr("198.18.0.4"), aIP)
++	assert.Equal(t, netip.MustParseAddr("198.18.0.5"), bIP)
++
++	// configs.updateConfigs now calls resolver.StoreFakePoolState() before
++	// Parse; executor.Shutdown does the same on SIGTERM.
++	oldPool.StoreState()
++
++	// Reuse the same open bbolt handle, exactly as cachefile.Cache() singleton
++	// is shared between the old and parsed replacement pools.
++	oldStore, ok := oldPool.store.(*cachefileStore)
++	if !ok {
++		t.Fatalf("old pool store is %T, want *cachefileStore", oldPool.store)
++	}
++	cacheFile := oldStore.cache.CacheFile
++
++	newPool, err := New(Options{IPNet: ipnet, Size: 10})
++	assert.NoError(t, err)
++	newPool.store = newCachefileStore(cacheFile, ipnet)
++	newPool.restoreState()
++
++	// The cursor must be restored from the checkpoint rather than reset.
++	assert.Equal(t, oldPool.offset, newPool.offset)
++	assert.Equal(t, netip.MustParseAddr("198.18.0.5"), newPool.offset)
++
++	// restoreState must not have flushed the existing mappings.
++	if host, ok := newPool.LookBack(aIP); !ok || host != "a.test" {
++		t.Fatalf("a.test mapping was flushed during restore: host=%q ok=%v", host, ok)
++	}
++	if host, ok := newPool.LookBack(bIP); !ok || host != "b.test" {
++		t.Fatalf("b.test mapping was flushed during restore: host=%q ok=%v", host, ok)
++	}
++
++	newPool.CloneFrom(oldPool)
++
++	cIP := newPool.Lookup("c.test")
++	assert.Equal(t, netip.MustParseAddr("198.18.0.6"), cIP)
++
++	if host, ok := newPool.LookBack(aIP); !ok || host != "a.test" {
++		t.Fatalf("a.test mapping lost after persistent reload: host=%q ok=%v", host, ok)
++	}
++	if host, ok := newPool.LookBack(bIP); !ok || host != "b.test" {
++		t.Fatalf("b.test mapping lost after persistent reload: host=%q ok=%v", host, ok)
++	}
++	if host, ok := newPool.LookBack(cIP); !ok || host != "c.test" {
++		t.Fatalf("c.test mapping missing: host=%q ok=%v", host, ok)
++	}
++}

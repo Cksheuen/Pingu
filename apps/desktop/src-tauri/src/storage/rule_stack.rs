@@ -57,6 +57,10 @@ impl AppConfig {
             if !matches!(rule.outbound.as_str(), "direct" | "proxy" | "block") {
                 return Err("Unsupported rule outbound".into());
             }
+            if rule.rule_type == "domain_set" {
+                rule.match_value = super::domain_rules::normalize(&rule.match_value)?.join("\n");
+                continue;
+            }
             if rule.match_value.is_empty()
                 || rule
                     .match_value

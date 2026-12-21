@@ -13,7 +13,7 @@ pub fn authorize(request: ureq::Request) -> ureq::Request {
 pub fn request(port: u16, method: &str, path: &str, body: Option<Value>) -> Result<Value, String> {
     request_with_timeout(port, method, path, body, Duration::from_secs(12))
 }
-fn request_with_timeout(
+pub(crate) fn request_with_timeout(
     port: u16,
     method: &str,
     path: &str,
@@ -40,6 +40,20 @@ fn request_with_timeout(
         .into_json()
         .map_err(|_| "Invalid Mihomo controller response.".into())
 }
+/// Classify a `/version` body's `version` string by the Pingu fake-IP
+/// continuity patch. Only `-pingu-routeN` with N >= 2 keeps the fake-IP pool
+/// cursor across `PUT /configs` reloads and preserves the persistent cache.
+pub(crate) fn fake_ip_continuity_from_version(version: &str) -> bool {
+    let Some(marker) = version.find("-pingu-route") else {
+        return false;
+    };
+    let digits: String = version[marker + "-pingu-route".len()..]
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    digits.parse::<u32>().is_ok_and(|number| number >= 2)
+}
+
 /// No force flag: Mihomo preserves the mixed listener and established streams.
 pub fn reload(port: u16, payload: &str) -> Result<(), String> {
     request_with_timeout(
@@ -76,7 +90,16 @@ pub struct StrategyGroup {
     pub history: Vec<DelayHistory>,
 }
 pub fn groups(port: u16) -> Result<Vec<StrategyGroup>, String> {
-    let body = request(port, "GET", "/proxies", None)?;
+    groups_with_timeout(port, Duration::from_secs(12))
+}
+
+/// Same `/proxies` lookup with a caller-supplied timeout so startup retries
+/// can bound each request by the remaining deadline.
+pub(crate) fn groups_with_timeout(
+    port: u16,
+    timeout: Duration,
+) -> Result<Vec<StrategyGroup>, String> {
+    let body = request_with_timeout(port, "GET", "/proxies", None, timeout)?;
     let map = body["proxies"].as_object().ok_or("Missing proxy groups.")?;
     let mut groups = map
         .iter()

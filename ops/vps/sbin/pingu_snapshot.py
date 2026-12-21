@@ -22,6 +22,8 @@ import posixpath
 import re
 import secrets
 import shutil
+import sqlite3
+from contextlib import closing
 import socket
 import stat
 import subprocess
@@ -183,6 +185,51 @@ MIHOMO_ALLOWED_PREFIXES = [
 ] + MIHOMO_FILES + MIHOMO_DIRS + RUNTIME_CONTROL_PATHS + ["etc/systemd/system/mihomo.service.d"]
 
 
+# Optional mesh assets share the existing encrypted snapshot/restore envelope.
+# SQLite uses its online backup API so committed WAL changes are included.
+MESH_FILES = [
+    "usr/local/bin/headscale", "usr/local/sbin/pingu_mesh.py",
+    "etc/pingu-mesh/config.yaml", "etc/pingu-mesh/policy.hujson",
+    "etc/systemd/system/pingu-mesh.service",
+    "var/lib/pingu-mesh/noise_private.key", "var/lib/pingu-mesh/derp_private.key",
+]
+MESH_OPTIONAL = ["etc/pingu-mesh/control-url", "var/lib/pingu-mesh/acme", "var/lib/pingu-gate/mesh-revoked.json", "etc/pingu-gate.control-token"]
+MESH_ALLOWED = MESH_FILES + MESH_OPTIONAL + ["var/lib/pingu-mesh/db.sqlite"]
+ALLOWED_RESTORE_PREFIXES.extend(MESH_ALLOWED)
+MIHOMO_ALLOWED_PREFIXES.extend(MESH_ALLOWED)
+
+
+def _stage_mesh(source_root, rootfs, present):
+    if not (source_root / "etc/pingu-mesh/config.yaml").exists():
+        return
+    for rel in MESH_FILES:
+        src = source_root / rel
+        if not src.is_file() or src.is_symlink():
+            raise SnapshotError("missing or unsafe mesh asset: " + rel)
+        _copy_path(src, rootfs / rel, rel)
+        present.append(rel)
+    for rel in MESH_OPTIONAL:
+        src = source_root / rel
+        if src.exists():
+            _copy_path(src, rootfs / rel, rel)
+            present.append(rel)
+    rel = "var/lib/pingu-mesh/db.sqlite"
+    src, dst = source_root / rel, rootfs / rel
+    if not src.is_file() or src.is_symlink():
+        raise SnapshotError("missing or unsafe mesh database")
+    try:
+        with closing(sqlite3.connect(src.resolve().as_uri() + "?mode=ro", uri=True, timeout=10)) as source:
+            with closing(sqlite3.connect(dst)) as target:
+                source.backup(target, pages=128, sleep=0.05)
+                target.execute("PRAGMA journal_mode=DELETE")
+                if target.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+                    raise SnapshotError("mesh database integrity check failed")
+        os.chmod(dst, 0o600)
+    except sqlite3.Error as exc:
+        raise SnapshotError("cannot snapshot mesh database") from exc
+    present.append(rel)
+
+
 def runtime_controls(config):
     """Saved optional-policy state, without importing an executable controller."""
     state = config.get("pingu-runtime-controls")
@@ -260,8 +307,6 @@ def sha256_file(path):
     return digest.hexdigest()
 
 
-def _sha256_bytes(data):
-    return hashlib.sha256(data).hexdigest()
 
 
 def _new_snapshot_id():
@@ -345,6 +390,7 @@ def _stage_portal(source_root, rootfs, missing):
 
 
 def _stage_optional(source_root, rootfs, present, missing, profile="xray"):
+    _stage_mesh(source_root, rootfs, present)
     for rel in OPTIONAL_PATHS + (RUNTIME_CONTROL_PATHS if profile == "mihomo" else []):
         src = source_root / rel
         if src.exists():

@@ -1,5 +1,6 @@
 use super::*;
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 fn endpoint(server: &str, port: u16) -> ProxySettings {
     ProxySettings {
@@ -14,6 +15,7 @@ struct Fake {
     values: HashMap<String, [ProxySettings; 3]>,
     writes: usize,
     fail_once_at: Option<usize>,
+    stale_loopback: bool,
 }
 impl Fake {
     fn new(before: [ProxySettings; 3]) -> Self {
@@ -22,10 +24,12 @@ impl Fake {
             values: HashMap::from([("Wi-Fi".into(), before)]),
             writes: 0,
             fail_once_at: None,
+            stale_loopback: false,
         }
     }
 }
 impl ProxyIo for Fake {
+    fn unreachable_loopback(&mut self, _: &ProxySettings) -> bool { self.stale_loopback }
     fn service(&mut self) -> Result<String, String> {
         Ok(self.active.clone())
     }
@@ -138,4 +142,74 @@ fn idle_or_authenticated_proxy_is_never_overwritten() {
     assert!(acquire(&mut state, &mut io, 2080).is_err());
     assert_eq!(io.writes, 0);
     assert_eq!(io.values["Wi-Fi"], before);
+}
+
+#[test]
+fn disconnect_does_not_restore_refused_loopback_proxy() {
+    let mut io = Fake::new(std::array::from_fn(|_| endpoint("127.0.0.1", 7897)));
+    io.stale_loopback = true;
+    let mut state = None;
+    acquire(&mut state, &mut io, 2080).unwrap();
+    assert!(io.values["Wi-Fi"].iter().all(|p| p.enabled && p.port == Some(2080)));
+    release(&mut state, &mut io).unwrap();
+    assert!(io.values["Wi-Fi"].iter().all(|p| !p.enabled && p.port == Some(7897)));
+}
+
+#[test]
+fn concurrent_read_helper_runs_three_reads_in_parallel_and_keeps_order() {
+    let started = Instant::now();
+    let settings = read_proxy_settings_concurrently(|kind| {
+        std::thread::sleep(Duration::from_millis(100));
+        let server = match kind {
+            Kind::Http => "http",
+            Kind::Https => "https",
+            Kind::Socks => "socks",
+        };
+        Ok(ProxySettings {
+            server: server.into(),
+            ..ProxySettings::default()
+        })
+    })
+    .expect("all three reads succeed");
+
+    // Three serial reads would take ~300 ms; concurrency finishes in ~100 ms.
+    assert!(
+        started.elapsed() < Duration::from_millis(300),
+        "reads were not concurrent: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(settings[0].server, "http");
+    assert_eq!(settings[1].server, "https");
+    assert_eq!(settings[2].server, "socks");
+}
+
+#[test]
+fn concurrent_read_helper_returns_first_kind_error_in_order() {
+    let error = read_proxy_settings_concurrently(|kind| match kind {
+        Kind::Http => Err("http read failed".to_string()),
+        Kind::Https => Err("https read failed".to_string()),
+        Kind::Socks => Ok(ProxySettings::default()),
+    })
+    .expect_err("two failing reads must surface an error");
+
+    assert_eq!(error, "http read failed");
+}
+
+#[test]
+fn network_service_parsing_maps_device_to_preceding_service_name() {
+    let order = "(1) Wi-Fi\n\
+     (Hardware Port: Wi-Fi, Device: en0)\n\
+     (2) Ethernet\n\
+     (Hardware Port: Ethernet, Device: en1)\n";
+    assert_eq!(
+        parse_service_for_device(order, "en0").as_deref(),
+        Some("Wi-Fi")
+    );
+    assert_eq!(
+        parse_service_for_device(order, "en1").as_deref(),
+        Some("Ethernet")
+    );
+    assert_eq!(parse_service_for_device(order, "en9"), None);
+    assert_eq!(parse_default_interface("interface: en0\n"), Some("en0".into()));
+    assert_eq!(parse_default_interface("nothing here\n"), None);
 }

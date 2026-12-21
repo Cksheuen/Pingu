@@ -1,6 +1,7 @@
 //! A launchd network helper authorized at installation. Each connection owns
 //! one core and a session-scoped DNS override, both removed on app disconnect.
 use serde_json::{json, Value};
+use std::time::Duration;
 
 #[cfg(target_os = "macos")]
 mod dns;
@@ -39,22 +40,74 @@ pub fn enabled(path: &str) -> bool {
 }
 
 pub fn verify_interface(port: u16) -> Result<(), String> {
-    let value = crate::mihomo::controller::request(port, "GET", "/configs", None)?;
+    verify_interface_with(port, Duration::from_secs(12), interface_device_exists)
+}
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn if_nametoindex(name: *const std::ffi::c_char) -> u32;
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn interface_device_exists(device: &str) -> bool {
+    let Ok(name) = std::ffi::CString::new(device) else {
+        return false;
+    };
+    unsafe { if_nametoindex(name.as_ptr()) != 0 }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn interface_device_exists(_device: &str) -> bool {
+    true
+}
+
+/// Same readiness check with an injectable presence probe so tests do not
+/// depend on a host `utun` device. `timeout` bounds the `/configs` request;
+/// startup retries pass the remaining deadline budget.
+pub fn verify_interface_with(
+    port: u16,
+    timeout: Duration,
+    iface_exists: impl Fn(&str) -> bool,
+) -> Result<(), String> {
+    let value = crate::mihomo::controller::request_with_timeout(
+        port,
+        "GET",
+        "/configs",
+        None,
+        timeout,
+    )?;
     let device = value["tun"]["device"].as_str().unwrap_or("");
     if value["tun"]["enable"] != true || !device.starts_with("utun") {
         return Err("Mihomo did not enable its TUN interface. Check the core logs.".into());
     }
-    #[cfg(target_os = "macos")]
-    {
-        unsafe extern "C" {
-            fn if_nametoindex(name: *const std::ffi::c_char) -> u32;
-        }
-        let name = std::ffi::CString::new(device).map_err(|_| "Invalid TUN interface name")?;
-        if unsafe { if_nametoindex(name.as_ptr()) } == 0 {
-            return Err("The configured TUN interface is missing from macOS.".into());
-        }
+    if !iface_exists(device) {
+        return Err("The configured TUN interface is missing from macOS.".into());
     }
     Ok(())
+}
+
+/// Current system DNS upstreams for the stable-change watcher.
+pub fn system_upstreams() -> Result<Vec<String>, String> {
+    #[cfg(target_os = "macos")]
+    {
+        dns::system_upstreams()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err("TUN DNS monitoring is supported on macOS only.".into())
+    }
+}
+
+/// Upstreams baked into the config generated on this thread.
+pub fn take_generated_upstreams() -> Option<Vec<String>> {
+    #[cfg(target_os = "macos")]
+    {
+        dns::take_generated_upstreams()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -63,7 +116,7 @@ mod macos {
     use std::fs;
     use std::io::{BufRead, BufReader, Read, Write};
     use std::os::fd::AsRawFd;
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::{Component, Path, PathBuf};
     use std::process::{Child, Command, Stdio};
@@ -77,13 +130,22 @@ mod macos {
         fn geteuid() -> u32;
         fn getpeereid(socket: i32, uid: *mut u32, gid: *mut u32) -> i32;
         fn kill(pid: i32, signal: i32) -> i32;
+        fn flock(fd: i32, operation: i32) -> i32;
     }
+
+    // Darwin values for flock(2) and open(2); the crate does not depend on libc.
+    const LOCK_EX: i32 = 2;
+    const LOCK_NB: i32 = 4;
+    const O_NOFOLLOW: i32 = 0x0100;
 
     pub struct PrivilegedProcess {
         control: UnixStream,
         running: Arc<AtomicBool>,
         completed: mpsc::Receiver<Result<(), String>>,
         socket_dir: PathBuf,
+        /// Store mode the root worker actually applied, from its `mihomo -v`
+        /// probe. False for an old helper whose handshake omits the field.
+        fake_ip_continuity: bool,
     }
 
     impl PrivilegedProcess {
@@ -132,20 +194,10 @@ mod macos {
                 return Err("TUN worker did not have administrator authorization.".into());
             }
             let _ = fs::remove_file(socket);
-            let mut reader = control_reader(&stream)?;
-            let mut first = String::new();
-            reader
-                .read_line(&mut first)
-                .map_err(|e| format!("TUN worker handshake failed: {e}"))?;
-            let event: Value = serde_json::from_str(&first)
-                .map_err(|_| "TUN worker did not acknowledge startup")?;
-            if event["event"] != "started" {
-                return Err(event["error"]
-                    .as_str()
-                    .unwrap_or("The TUN worker could not launch the bundled core.")
-                    .to_owned());
-            }
-            stream.set_read_timeout(None).map_err(|e| e.to_string())?;
+            let (reader, fake_ip_continuity) = read_started(&stream)?;
+            // Clear the handshake read timeout on the shared socket so the
+            // long-lived log reader waits indefinitely for worker frames.
+            set_read_timeout_tolerating_closed_peer(&stream, None)?;
             let running = Arc::new(AtomicBool::new(true));
             let live = running.clone();
             let (tx, completed) = mpsc::channel();
@@ -178,7 +230,14 @@ mod macos {
                 running,
                 completed,
                 socket_dir: socket.parent().unwrap().to_owned(),
+                fake_ip_continuity,
             })
+        }
+
+        /// Whether the worker enabled the persistent fake-IP store on the
+        /// bundled core it actually spawned.
+        pub fn fake_ip_continuity(&self) -> bool {
+            self.fake_ip_continuity
         }
 
         pub fn is_running(&self) -> bool {
@@ -207,17 +266,83 @@ mod macos {
         }
     }
 
-    pub(super) fn control_reader(stream: &UnixStream) -> Result<BufReader<UnixStream>, String> {
+    /// Set the socket read deadline. Darwin returns EINVAL
+    /// (`ErrorKind::InvalidInput`) from `SO_RCVTIMEO` once the peer has
+    /// already closed the socket; the next read then returns 0 and the caller
+    /// reports EOF, while buffered frames still drain. Treat that as success
+    /// instead of turning it into a raw OS error.
+    fn set_read_timeout_tolerating_closed_peer(
+        stream: &UnixStream,
+        timeout: Option<Duration>,
+    ) -> Result<(), String> {
+        if let Err(error) = stream.set_read_timeout(timeout) {
+            if error.kind() != std::io::ErrorKind::InvalidInput {
+                return Err(error.to_string());
+            }
+        }
+        Ok(())
+    }
+
+    /// Build the handshake/log reader for an accepted worker stream. The
+    /// `read_timeout` bounds the first handshake frame (10 s in production);
+    /// tests inject a shorter duration.
+    pub(super) fn control_reader(
+        stream: &UnixStream,
+        read_timeout: Duration,
+    ) -> Result<BufReader<UnixStream>, String> {
         // Darwin accept() inherits O_NONBLOCK from the polling listener. The
         // handshake/log reader must wait for frames rather than treating a
         // momentarily empty socket as worker exit.
         stream.set_nonblocking(false).map_err(|e| e.to_string())?;
-        stream
-            .set_read_timeout(Some(Duration::from_secs(10)))
-            .map_err(|e| e.to_string())?;
+        // EINVAL after peer close is the EOF handshake case: the next read
+        // returns 0 and read_started reports the closed message. Continue
+        // without the deadline instead of turning it into a raw error.
+        set_read_timeout_tolerating_closed_peer(stream, Some(read_timeout))?;
         Ok(BufReader::new(
             stream.try_clone().map_err(|e| e.to_string())?,
         ))
+    }
+
+    /// Read and validate the worker's first frame after the peer-uid check
+    /// (which stays in [`PrivilegedProcess::launch`]). Returns the buffered
+    /// reader and the continuity bit from the `started` handshake. A worker
+    /// built before the field omits it, so the bit defaults to false.
+    pub(super) fn read_started(
+        stream: &UnixStream,
+    ) -> Result<(BufReader<UnixStream>, bool), String> {
+        read_started_with_timeout(stream, Duration::from_secs(10))
+    }
+
+    /// [`read_started`] with an injectable handshake read timeout.
+    pub(super) fn read_started_with_timeout(
+        stream: &UnixStream,
+        read_timeout: Duration,
+    ) -> Result<(BufReader<UnixStream>, bool), String> {
+        let mut reader = control_reader(stream, read_timeout)?;
+        let mut first = String::new();
+        match reader.read_line(&mut first) {
+            Ok(0) => return Err("TUN worker closed before acknowledging startup".into()),
+            Ok(_) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) =>
+            {
+                return Err("TUN worker handshake timed out".into());
+            }
+            Err(error) => return Err(format!("TUN worker handshake failed: {error}")),
+        }
+        let event: Value = serde_json::from_str(&first)
+            .map_err(|_| "TUN worker did not acknowledge startup")?;
+        if event["event"] != "started" {
+            return Err(event["error"]
+                .as_str()
+                .unwrap_or("The TUN worker could not launch the bundled core.")
+                .to_owned());
+        }
+        let fake_ip_continuity = handshake_fake_ip_continuity(&event);
+        Ok((reader, fake_ip_continuity))
     }
 
     struct RootRuntime(PathBuf);
@@ -307,6 +432,146 @@ mod macos {
         }
     }
 
+    /// Root-only stable home for the persistent fake-IP cache shared across
+    /// reconnects. The directory itself never lives under the per-connect
+    /// `/private/var/run/pingu-tun-<uuid>` runtime that is deleted on exit.
+    const STABLE_CACHE_DIR: &str = "/private/var/db/com.pingu.network";
+
+    /// Validate an existing stable cache directory or create it root-only.
+    ///
+    /// Pure path checks so the rejection branches are unit-testable on temp
+    /// directories without root. The caller is the root worker; a newly
+    /// created directory is therefore owned by uid 0.
+    pub(super) fn ensure_stable_cache_dir(path: &Path) -> Result<(), String> {
+        match fs::symlink_metadata(path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err("Stable cache directory must not be a symlink".into());
+                }
+                if !meta.is_dir() {
+                    return Err("Stable cache path is not a directory".into());
+                }
+                let mode = meta.mode();
+                if mode & 0o022 != 0 {
+                    return Err("Stable cache directory is group- or world-writable".into());
+                }
+                if meta.uid() != 0 {
+                    return Err("Stable cache directory is not owned by root".into());
+                }
+                Ok(())
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir(path).map_err(|e| e.to_string())?;
+                fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+                    .map_err(|e| e.to_string())?;
+                Ok(())
+            }
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
+    /// Point the per-connect runtime's `cache.db` at the stable cache file.
+    /// The runtime directory is a fresh UUID directory, so the link cannot
+    /// already exist. `remove_dir_all` on exit unlinks the symlink itself and
+    /// never follows it into the stable cache.
+    pub(super) fn link_stable_cache(
+        root_runtime: &Path,
+        stable_dir: &Path,
+    ) -> Result<PathBuf, String> {
+        let link = root_runtime.join("cache.db");
+        let target = stable_dir.join("cache.db");
+        std::os::unix::fs::symlink(&target, &link).map_err(|e| e.to_string())?;
+        Ok(link)
+    }
+
+    /// Probe whether the stable `cache.db` is free for a new core. Creates the
+    /// file root-only with `O_NOFOLLOW` (a symlink at the path is refused) and
+    /// takes a non-blocking exclusive flock, releasing it on close. A
+    /// previous root core still shutting down keeps bbolt's flock for up to
+    /// its 1 s open timeout; on timeout bbolt runs with `DB == nil` and drops
+    /// every fake-IP write, so handing it the symlink would break mappings.
+    /// Any open/lock failure reports busy so the caller falls back to a
+    /// per-connect cache instead.
+    pub(super) fn stable_cache_is_free(cache_path: &Path) -> bool {
+        let Ok(file) = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .mode(0o600)
+            .custom_flags(O_NOFOLLOW)
+            .open(cache_path)
+        else {
+            return false;
+        };
+        let free = unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) } == 0;
+        // Dropping the file closes the fd and releases the probe lock.
+        drop(file);
+        free
+    }
+
+    fn stable_cache_dir() -> &'static Path {
+        Path::new(STABLE_CACHE_DIR)
+    }
+
+    /// Read the worker-reported continuity bit from the `started` handshake.
+    /// A helper built before this field existed omits it; that means the store
+    /// was not enabled and the app must treat the core as non-continuous.
+    pub(super) fn handshake_fake_ip_continuity(event: &Value) -> bool {
+        event
+            .get("fake_ip_continuity")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    }
+
+    /// Pure worker decision from the bundled core's `-v` output: the
+    /// persistent `store-fake-ip` setting and its stable cache are enabled
+    /// together only for the route2+ continuity build. Every other core keeps
+    /// the generated `store-fake-ip: false` payload and uses a per-connect
+    /// memory pool.
+    pub(super) fn fake_ip_store_decision(version_output: &str) -> bool {
+        crate::mihomo::controller::fake_ip_continuity_from_version(version_output)
+    }
+
+    /// Run the sibling core's `-v` with a cleared environment and a bounded
+    /// wait. The binary is the exact path later spawned with `-f`. Any spawn
+    /// failure, timeout or non-zero exit yields an empty string so the caller
+    /// falls back to the memory store rather than guessing capability.
+    fn bundled_core_version(binary: &Path) -> String {
+        let Ok(mut child) = Command::new(binary)
+            .arg("-v")
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+            .env("HOME", "/tmp")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            return String::new();
+        };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => {
+                    let mut output = String::new();
+                    if let Some(mut stdout) = child.stdout.take() {
+                        let _ = stdout.read_to_string(&mut output);
+                    }
+                    return output;
+                }
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                // Timed out or wait error: terminate and report no version.
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return String::new();
+                }
+            }
+        }
+    }
+
     struct Core(Child);
     impl Core {
         fn terminate(&mut self) -> Result<(), String> {
@@ -375,6 +640,23 @@ mod macos {
         let mut value: Value = serde_json::from_slice(&payload).map_err(|e| e.to_string())?;
         validate_config(&value)?;
         let dns_port = super::dns::prepare(&mut value)?;
+        // Probe the exact bundled core we are about to spawn. Only the
+        // route2+ continuity build may take the persistent store: on the
+        // pinned core a persistent pool is flushed by every PUT /configs.
+        let binary = std::env::current_exe()
+            .map_err(|e| e.to_string())?
+            .parent()
+            .ok_or("Missing bundle")?
+            .join("mihomo");
+        let store_fake_ip = fake_ip_store_decision(&bundled_core_version(&binary));
+        if store_fake_ip {
+            // Only the root helper owns the stable cache below, so enable the
+            // persistent fake-IP store exclusively in this root payload.
+            if !value["profile"].is_object() {
+                value["profile"] = json!({});
+            }
+            value["profile"]["store-fake-ip"] = json!(true);
+        }
         let payload = serde_json::to_vec(&value).map_err(|e| e.to_string())?;
         let stream = UnixStream::connect(socket).map_err(|e| e.to_string())?;
         let mut uid = 0;
@@ -394,15 +676,26 @@ mod macos {
         let root = RootRuntime(root_path);
         fs::set_permissions(&root.0, fs::Permissions::from_mode(0o700))
             .map_err(|e| e.to_string())?;
+        // Stable, root-owned fake-IP cache shared across reconnects; the
+        // per-connect runtime only carries a symlink into it. This exists
+        // only for a continuity-capable core, which is the same condition
+        // that enabled store-fake-ip above. When a previous core still holds
+        // the cache flock, skip the link so this core creates its own
+        // cache.db in the fresh runtime dir instead of opening a locked stable
+        // file (bbolt would run with a nil DB and drop writes).
+        let mut stable_cache_busy = false;
+        if store_fake_ip {
+            ensure_stable_cache_dir(stable_cache_dir())?;
+            let stable_cache = stable_cache_dir().join("cache.db");
+            stable_cache_busy = !stable_cache_is_free(&stable_cache);
+            if !stable_cache_busy {
+                link_stable_cache(&root.0, stable_cache_dir())?;
+            }
+        }
         let root_config = root.0.join("config.json");
         crate::mihomo::private_write(&root_config, &payload)?;
-        let binary = std::env::current_exe()
-            .map_err(|e| e.to_string())?
-            .parent()
-            .ok_or("Missing bundle")?
-            .join("mihomo");
         let mut child = Core(
-            Command::new(binary)
+            Command::new(&binary)
                 .args(["-f"])
                 .arg(&root_config)
                 .arg("-d")
@@ -423,7 +716,18 @@ mod macos {
                 return Err(error);
             }
         };
-        event(&writer, json!({"event":"started"}));
+        event(
+            &writer,
+            json!({"event":"started","fake_ip_continuity":store_fake_ip}),
+        );
+        if stable_cache_busy {
+            // Sent after the handshake frame so the app's startup read still
+            // sees `started` first; the reader forwards `line` to core logs.
+            event(
+                &writer,
+                json!({"line":"Stable fake-IP cache is busy; using a per-connect cache"}),
+            );
+        }
         let outputs: Vec<Box<dyn std::io::Read + Send>> = vec![
             Box::new(child.0.stdout.take().unwrap()),
             Box::new(child.0.stderr.take().unwrap()),
@@ -476,13 +780,16 @@ pub fn worker_entry() -> Option<i32> {
     let mode = args.get(1).and_then(|v| v.to_str());
     if !matches!(
         mode,
-        Some("--pingu-network-helper" | "--pingu-network-client")
+        Some("--pingu-network-helper" | "--pingu-network-client" | "--update-network-helper")
     ) {
         return None;
     }
     #[cfg(target_os = "macos")]
     {
         let result = match mode {
+            // Explicit maintenance action; normal launches keep reusing the
+            // installed helper and never prompt merely because the UI changed.
+            Some("--update-network-helper") if args.len() == 2 => helper::install(),
             Some("--pingu-network-helper") if args.len() == 2 => helper::run(),
             Some("--pingu-network-client") => helper::client(&args[2..]),
             _ => Err("Invalid network component arguments".into()),

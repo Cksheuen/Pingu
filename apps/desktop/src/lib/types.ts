@@ -16,7 +16,7 @@ export interface Node {
   alpn: string[];
 }
 
-export type RuleType = "geosite" | "geoip" | "domain_suffix" | "domain" | "ip_cidr" | "ip_is_private";
+export type RuleType = "geosite" | "geoip" | "domain_suffix" | "domain" | "domain_set" | "ip_cidr" | "ip_is_private";
 export type Outbound = "direct" | "proxy" | "block";
 export type Strategy = "direct" | "proxy";
 

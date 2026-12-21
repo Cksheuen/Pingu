@@ -1,6 +1,26 @@
 use super::*;
 
 #[test]
+fn inline_domain_list_keeps_suffix_exact_semantics_and_rule_priority() {
+    let mut config = AppConfig::default_config();
+    config.rule_groups[0].rules = vec![
+        Rule { id: "exception".into(), rule_type: "domain".into(), match_value: "blocked.example.com".into(), outbound: "block".into() },
+        Rule { id: "list".into(), rule_type: "domain_set".into(), match_value: "+.example.com\nexample.com.cdn.test\nsub.example.com".into(), outbound: "direct".into() },
+        Rule { id: "later".into(), rule_type: "domain_suffix".into(), match_value: "cdn.test".into(), outbound: "proxy".into() },
+    ];
+    let out = try_generate_app_config(&config, config.active_rule_group().unwrap(), &[], 0, 0).unwrap();
+    let rules = out["rules"].as_array().unwrap();
+    let list = rules.iter().position(|r| r == "RULE-SET,pingu-domain-list-1,DIRECT").unwrap();
+    assert_eq!(rules[list - 1], "DOMAIN,blocked.example.com,REJECT");
+    assert_eq!(rules[list + 1], "DOMAIN-SUFFIX,cdn.test,Pingu Proxy");
+    assert_eq!(out["rule-providers"]["pingu-domain-list-1"], json!({
+        "type": "inline", "behavior": "domain", "payload": ["+.example.com", "example.com.cdn.test"]
+    }));
+    config.rule_groups[0].rules[1].match_value = "*.example.com".into();
+    assert!(try_generate_app_config(&config, config.active_rule_group().unwrap(), &[], 0, 0).is_err());
+}
+
+#[test]
 fn enabled_stack_uses_one_global_fallback_after_all_groups_and_subscription_rules() {
     use crate::storage::rule_stack::RuleStack;
     let mut config = AppConfig::default_config();
@@ -830,4 +850,37 @@ fn create_rule_without_id_gets_a_unique_persistable_identity() {
     assert_ne!(first.id, second.id);
     let restored: Rule = serde_json::from_value(serde_json::to_value(&first).unwrap()).unwrap();
     assert_eq!(first.id, restored.id);
+}
+
+#[test]
+fn subscription_authorities_stay_real_in_tun_without_exposing_tokens() {
+    for mode in ["blacklist", "whitelist", "rule"] {
+        let mut config = AppConfig::default_config();
+        config.network_mode = crate::system::tun::NetworkMode::Tun;
+        let mut source = subscription("control");
+        source.input = "https://control.example/s/secret-token?format=clash".into();
+        source.fragment["dns"]["fake-ip-filter-mode"] = json!(mode);
+        source.fragment["dns"]["fake-ip-filter"] = if mode == "rule" {
+            json!(["DOMAIN-SUFFIX,example,fake-ip", "MATCH,real-ip"])
+        } else { json!(["+.example", "*.lan"]) };
+        let mut disabled = subscription("disabled");
+        disabled.input = "https://disabled.example/s/other-secret".into();
+        disabled.enabled = false;
+        config.subscriptions = vec![source, disabled];
+        let out = try_generate_app_config(&config, config.active_rule_group().unwrap(), &[], 19090, 12080).unwrap();
+        let filters = out["dns"]["fake-ip-filter"].as_array().unwrap();
+        if mode == "blacklist" {
+            assert_eq!(filters, &vec![json!("+.example"), json!("*.lan"), json!("control.example")]);
+        } else {
+            assert_eq!(filters[0], "DOMAIN,control.example,real-ip");
+            assert_eq!(out["dns"]["fake-ip-filter-mode"], "rule");
+            if mode == "whitelist" {
+                assert_eq!(out["rule-providers"]["pingu-subscription-dns-whitelist"]["payload"], json!(["+.example", "*.lan"]));
+                assert_eq!(filters.last().unwrap(), "MATCH,real-ip");
+            } else { assert_eq!(filters[1], "DOMAIN-SUFFIX,example,fake-ip"); }
+        }
+        let text = out.to_string();
+        assert!(!text.contains("secret-token"));
+        assert!(!text.contains("disabled.example"));
+    }
 }

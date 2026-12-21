@@ -10,24 +10,17 @@ def render(prefix, csrf):
     prefix = html.escape(prefix, quote=True)
     csrf = html.escape(csrf, quote=True)
     return f"""
-<style>
-.connections-panel{{min-width:0}}.connections-controls{{display:flex;gap:12px;flex-wrap:wrap;align-items:center;margin:20px 0}}
-.connections-controls input{{flex:1;min-width:180px}}.connections-scroll{{overflow:auto;max-height:65vh}}
-.connections-table{{width:100%;border-collapse:collapse;font-size:13px;min-width:680px}}
-.connections-table th,.connections-table td{{padding:12px 10px;border-bottom:1px solid var(--line);text-align:left}}
-.connections-table th{{position:sticky;top:0;background:var(--surface-ice,#f7faff)}}.connections-table small{{display:block;color:var(--muted,#72766d);margin-top:4px}}
-.connections-summary{{font-size:15px;margin:12px 0}}.connections-table button{{padding:6px 10px;min-height:32px}}
-.connections-status[data-error=true]{{color:#a83728}}.connections-empty{{padding:32px;text-align:center;color:#72766d}}
-</style>
+
 <div class="connections-panel" id="connections-app" data-prefix="{prefix}" data-csrf="{csrf}">
 <div class="panel-head"><span>连接管理</span><a href="{prefix}">设备管理</a></div>
-<h2>VPS 实时连接</h2><p>查看当前目标、来源、路由与流量，按需断开连接。</p>
+<h1>VPS 实时连接</h1><p>查看当前目标、来源、路由与流量，按需断开连接。</p>
 <div class="connections-summary" id="connection-summary">正在读取连接…</div>
 <div class="connections-controls"><input id="connection-search" aria-label="搜索连接" placeholder="搜索域名、来源或路由" type="search">
-<button type="button" id="connection-refresh">刷新</button><button type="button" id="connection-close-all">断开全部</button></div>
+<button type="button" class="btn secondary" id="connection-refresh">刷新</button></div>
 <p class="connections-status" id="connection-status" role="status" aria-live="polite"></p>
 <div class="connections-scroll"><table class="connections-table"><thead><tr><th>目标</th><th>来源</th><th>路由</th><th>流量 ↑ / ↓</th><th>时长</th><th>操作</th></tr></thead><tbody id="connection-rows"></tbody></table></div>
 <div id="connection-empty" class="connections-empty" hidden>暂无活动连接</div>
+<div class="connections-footer"><button type="button" class="btn danger" id="connection-close-all">断开全部</button></div>
 </div><script src="{prefix}/connections.js" defer></script>
 """
 
@@ -48,6 +41,8 @@ SCRIPT = r"""(() => {
   };
   const textCell = (row, value, detail) => {
     const cell = document.createElement('td'); cell.textContent = value;
+    cell.dataset.label = ['目标', '来源', '路由', '流量 ↑ / ↓', '时长', '操作'][row.children.length];
+    cell.title = [value, detail].filter(Boolean).join(' · ');
     if (detail) { const small = document.createElement('small'); small.textContent = detail; cell.append(small); }
     row.append(cell); return cell;
   };

@@ -10,7 +10,7 @@ const statuses = {
 };
 function message(text, error = false) {
   $("message").textContent = text;
-  $("message").className = error ? "error" : "";
+  $("message").className = error ? "error" : "success";
 }
 async function api(path, data) {
   const r = await fetch("/api" + path, {
@@ -20,15 +20,15 @@ async function api(path, data) {
   });
   const result = await r.json();
   if (!r.ok) {
-    if (r.status === 401) showLogin();
+    if (r.status === 401) setSignedIn(false);
     throw new Error(result.error || "请求失败");
   }
   return result;
 }
-function showLogin() {
-  $("login").hidden = false;
-  $("dashboard").hidden = true;
-  $("logout").hidden = true;
+function setSignedIn(signedIn) {
+  $("login").hidden = signedIn;
+  $("dashboard").hidden = !signedIn;
+  $("logout").hidden = !signedIn;
 }
 function el(tag, text, className) {
   const n = document.createElement(tag);
@@ -55,20 +55,47 @@ async function action(b, fn) {
 function showLink(value) {
   $("created").hidden = false;
   $("subscription").value = value;
-  $("created").scrollIntoView({ behavior: "smooth", block: "center" });
+  $("subscription-clash").value = value + "?format=clash";
+  $("created").scrollIntoView({
+    behavior: matchMedia("(prefers-reduced-motion: reduce)").matches
+      ? "instant"
+      : "smooth",
+    block: "center",
+  });
 }
+const tones = {
+  active: "success",
+  pending: "warn",
+  revoking: "warn",
+  revoked: "off",
+  error: "danger",
+};
+function pill(text, tone) {
+  return el("span", text, `pill ${tone}`);
+}
+
 function render() {
+  renderStats();
+  renderNodes();
+  renderDevices();
+}
+
+function renderStats() {
   $("node-count").textContent = state.nodes.filter((x) => x.enabled).length;
   $("device-count").textContent = state.devices.filter(
     (x) => x.status === "active",
   ).length;
-  $("pending-count").textContent = state.devices.filter(
+  const pendingCount = state.devices.filter(
     (x) =>
       ["pending", "revoking"].includes(x.status) ||
       state.assignments.some((a) => a.device_id === x.id && a.error),
   ).length;
+  $("pending-count").textContent = pendingCount;
+  $("pending-count").parentElement.dataset.pending = String(pendingCount > 0);
+}
+
+function renderNodes() {
   $("nodes").replaceChildren();
-  $("devices").replaceChildren();
   if (!state.nodes.length)
     $("nodes").append(el("p", "还没有节点。点击“批量配置 JSON”添加。", "hint"));
   for (const n of state.nodes) {
@@ -80,14 +107,14 @@ function render() {
     );
     row.append(
       left,
-      el(
-        "span",
-        n.enabled ? "已启用" : "已隐藏",
-        `pill ${n.enabled ? "" : "off"}`,
-      ),
+      pill(n.enabled ? "已启用" : "已隐藏", n.enabled ? "success" : "off"),
     );
     $("nodes").append(row);
   }
+}
+
+function renderDevices() {
+  $("devices").replaceChildren();
   if (!state.devices.length)
     $("devices").append(el("p", "创建第一个设备订阅后会显示在这里。", "hint"));
   for (const d of state.devices) {
@@ -96,11 +123,7 @@ function render() {
       title = el("div", `${d.owner} / ${d.name}`, "row-title");
     const info = el("div", undefined, "meta");
     info.append(
-      el(
-        "span",
-        statuses[d.status],
-        `pill ${d.status === "active" ? "" : d.status === "revoked" ? "off" : "warn"}`,
-      ),
+      pill(statuses[d.status], tones[d.status]),
       document.createTextNode(new Date(d.created_at).toLocaleString()),
     );
     const assignments = state.assignments
@@ -126,6 +149,23 @@ function render() {
         }),
       );
     }
+    const meshPending = state.mesh_assignments?.some(
+      assignment => assignment.device_id === d.id && assignment.state !== "revoked" && assignment.error,
+    );
+    left.append(el("div", d.mesh_allowed
+      ? "开发机组网：已授权，端口由设备主动开放"
+      : meshPending ? "开发机组网：撤销待重试" : "开发机组网：未授权", "meta"));
+    if (d.status === "active") {
+      actions.append(button(d.mesh_allowed ? "关闭组网" : meshPending ? "重试关闭组网" : "允许组网", async () => {
+        const enabled = !d.mesh_allowed && !meshPending;
+        if (enabled && !confirm(`允许 ${d.owner} / ${d.name} 加入私有组网？此操作不会安装组件，设备仍需主动初始化并选择开放的端口。`)) return;
+        const result = await api(`/devices/${d.id}/mesh`, { enabled });
+        await refresh();
+        message(result.ok
+          ? enabled ? "已授权，请在对应设备的 Pingu 开发机页面初始化并连接。" : "组网权限已撤销。"
+          : "组网撤销尚未完成，请在 VPS 恢复后重试。", !result.ok);
+      }));
+    }
     if (d.status !== "revoked")
       actions.append(
         button(
@@ -134,7 +174,7 @@ function render() {
             if (
               d.status !== "revoking" &&
               !confirm(
-                `撤销 ${d.owner} / ${d.name} 的订阅和新连接权限？此设备无法恢复，可重新创建。`,
+                `撤销 ${d.owner} / ${d.name} 的订阅、组网和新连接权限？此设备无法恢复，可重新创建。`,
               )
             )
               return;
@@ -156,9 +196,7 @@ function render() {
 }
 async function refresh() {
   state = await api("/state");
-  $("login").hidden = true;
-  $("dashboard").hidden = false;
-  $("logout").hidden = false;
+  setSignedIn(true);
   render();
 }
 $("login-form").onsubmit = (e) => {
@@ -175,9 +213,10 @@ $("logout").onclick = () =>
     await api("/logout", {});
     state = { nodes: [], devices: [], assignments: [] };
     $("subscription").value = "";
+    $("subscription-clash").value = "";
     $("nodes-json").value = "";
     $("created").hidden = true;
-    showLogin();
+    setSignedIn(false);
     message("已退出。");
   });
 $("refresh").onclick = () => action($("refresh"), refresh);
@@ -260,9 +299,22 @@ $("sync-all").onclick = () =>
       failed > 0,
     );
   });
+const copyFeedback = new WeakMap();
+function copied(button) {
+  const previous = copyFeedback.get(button);
+  const label = previous?.label ?? button.textContent;
+  clearTimeout(previous?.timer);
+  button.textContent = "已复制";
+  const timer = setTimeout(() => {
+    button.textContent = label;
+    copyFeedback.delete(button);
+  }, 1500);
+  copyFeedback.set(button, { label, timer });
+}
 $("copy-link").onclick = () =>
   action($("copy-link"), async () => {
     await navigator.clipboard.writeText($("subscription").value);
+    copied($("copy-link"));
     message("已复制通用订阅链接。");
   });
 $("copy-clash").onclick = () =>
@@ -270,6 +322,7 @@ $("copy-clash").onclick = () =>
     await navigator.clipboard.writeText(
       $("subscription").value + "?format=clash",
     );
+    copied($("copy-clash"));
     message("已复制 Clash 订阅链接。");
   });
 refresh().catch((e) => {

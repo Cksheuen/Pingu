@@ -1,6 +1,19 @@
 use super::*;
 use crate::mihomo::config_gen::NameServerPolicy;
 
+#[test]
+fn domain_list_saves_normalized_entries_and_rejects_invalid_drafts_atomically() {
+    let mut config = fixture();
+    let mut group = config.rule_groups[0].clone();
+    group.rules = vec![rule("list", "domain_set", "+.EXAMPLE.COM\nsub.example.com\nexample.com.cdn.test", "direct")];
+    let saved = config.update_rule_group(group).unwrap();
+    assert_eq!(saved.rules[0].match_value, "+.example.com\nexample.com.cdn.test");
+    let mut invalid = saved.clone();
+    invalid.rules[0].match_value = "*.example.com".into();
+    assert!(config.update_rule_group(invalid).is_err());
+    assert_eq!(serde_json::to_value(&config.rule_groups[0]).unwrap(), serde_json::to_value(saved).unwrap());
+}
+
 fn rule(id: &str, kind: &str, value: &str, outbound: &str) -> Rule {
     Rule {
         id: id.into(),

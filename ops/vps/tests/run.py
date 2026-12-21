@@ -37,6 +37,25 @@ INVENTORY_EXCLUDED = {
 # Test files belong to exactly one scope. Production files may fan out to every
 # consumer whose behavior they affect.
 SCOPES = {
+    "mesh-cert": {
+        "module": "ops.vps.tests.test_pingu_mesh_cert",
+        "paths": ("ops/vps/sbin/pingu_mesh_cert.py", "ops/vps/tests/test_pingu_mesh_cert.py"),
+    },
+    "mesh-peer": {
+        "module": "ops.vps.tests.test_pingu_mesh_peer",
+        "paths": ("ops/vps/sbin/pingu_mesh_peer.py", "ops/vps/tests/test_pingu_mesh_peer.py"),
+    },
+    "mesh-connect": {
+        "module": "ops.vps.tests.test_pingu_mesh_connect",
+        "paths": ("ops/vps/sbin/pingu_mesh_connect.py", "ops/vps/tests/test_pingu_mesh_connect.py",
+                  "ops/vps/systemd/pingu-mesh-peer.service"),
+    },
+    "mesh": {
+        "module": "ops.vps.tests.test_pingu_mesh",
+        "paths": ("ops/vps/sbin/pingu_mesh.py", "ops/vps/tests/test_pingu_mesh.py",
+                  "ops/vps/config/headscale.example.yaml", "ops/vps/config/mesh-policy.example.hujson",
+                  "ops/vps/systemd/pingu-mesh.service"),
+    },
     "egress": {
         "module": "ops.vps.tests.test_pingu_egress",
         "paths": ("ops/vps/sbin/pingu_egress.py", "ops/vps/sbin/pingu_magpie.py", "ops/vps/warp", "ops/vps/tests/test_pingu_egress.py"),
@@ -58,13 +77,6 @@ SCOPES = {
             "ops/vps/systemd/pingu-backup.path",
         ),
     },
-    "connections": {
-        "module": "ops.vps.tests.test_pingu_connections",
-        "paths": (
-            "ops/vps/tests/test_pingu_connections.py",
-            "ops/vps/sbin/pingu_connections.py",
-        ),
-    },
     "device-access": {
         "module": "ops.vps.tests.test_pingu_device_access",
         "paths": (
@@ -77,6 +89,7 @@ SCOPES = {
         "paths": (
             "ops/vps/tests/test_pingu_gate.py",
             "ops/vps/sbin/pingu_gate.py",
+            "ops/vps/sbin/pingu_mesh.py",
             "ops/vps/sbin/pingu_device_access.py",
             "ops/vps/sbin/pingu_mihomo.py",
             "ops/vps/sbin/pingu_connections.py",

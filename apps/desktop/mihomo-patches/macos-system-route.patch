@@ -1,0 +1,154 @@
+diff --git a/listener/sing_tun/pingu_route_darwin.go b/listener/sing_tun/pingu_route_darwin.go
+new file mode 100644
+index 0000000..1f81ad0
+--- /dev/null
++++ b/listener/sing_tun/pingu_route_darwin.go
+@@ -0,0 +1,52 @@
++//go:build darwin
++
++package sing_tun
++
++import (
++	"net"
++	"net/netip"
++)
++
++// A connected UDP socket selects the kernel route/source address without
++// sending a datagram. Interface-prefix matching alone cannot discover routes
++// to remote subnets behind a point-to-point VPN. Do not cache the result: VPN
++// reconnects can replace the interface while a Pingu session remains running.
++func systemRouteSource(destination netip.Addr) (netip.Addr, error) {
++	network := "udp4"
++	if destination.Is6() {
++		network = "udp6"
++	}
++	conn, err := net.DialUDP(network, nil, net.UDPAddrFromAddrPort(netip.AddrPortFrom(destination, 9)))
++	if err != nil {
++		return netip.Addr{}, err
++	}
++	defer conn.Close()
++	return conn.LocalAddr().(*net.UDPAddr).AddrPort().Addr().Unmap(), nil
++}
++
++func pinguSystemRoute(destination netip.Addr, tunName string) string {
++	return pinguResolveSystemRoute(destination, tunName, systemRouteSource, func(source netip.Addr) string {
++		if iface, _ := DefaultInterfaceFinder.ByAddr(source); iface != nil {
++			return iface.Name
++		}
++		return ""
++	})
++}
++
++func pinguResolveSystemRoute(destination netip.Addr, tunName string,
++	sourceFor func(netip.Addr) (netip.Addr, error), interfaceFor func(netip.Addr) string) string {
++	if !destination.IsValid() || !destination.IsGlobalUnicast() {
++		return ""
++	}
++	source, err := sourceFor(destination)
++	if err != nil || !source.IsValid() {
++		return ""
++	}
++	name := interfaceFor(source)
++	// Our own TUN route must fall back to the original outbound detector;
++	// binding the outbound socket to it would feed traffic back into Mihomo.
++	if name == tunName || name == "<nil>" {
++		return ""
++	}
++	return name
++}
+diff --git a/listener/sing_tun/pingu_route_darwin_test.go b/listener/sing_tun/pingu_route_darwin_test.go
+new file mode 100644
+index 0000000..94dddda
+--- /dev/null
++++ b/listener/sing_tun/pingu_route_darwin_test.go
+@@ -0,0 +1,63 @@
++//go:build darwin
++
++package sing_tun
++
++import (
++	"errors"
++	"net"
++	"net/netip"
++	"testing"
++	"time"
++)
++
++func TestPinguRouteFollowsVPNReconnectAndExcludesOwnTun(t *testing.T) {
++	dst := netip.MustParseAddr("10.105.215.224")
++	vpnSource := netip.MustParseAddr("10.5.77.1")
++	name := "utun7"
++	sourceFor := func(netip.Addr) (netip.Addr, error) { return vpnSource, nil }
++	interfaceFor := func(source netip.Addr) string {
++		if source != vpnSource {
++			t.Fatalf("unexpected lookup: %s", source)
++		}
++		return name
++	}
++	if got := pinguResolveSystemRoute(dst, "utun4", sourceFor, interfaceFor); got != "utun7" {
++		t.Fatal(got)
++	}
++	name = "utun8"
++	if got := pinguResolveSystemRoute(dst, "utun4", sourceFor, interfaceFor); got != "utun8" {
++		t.Fatal(got)
++	}
++	name = "utun4"
++	if got := pinguResolveSystemRoute(dst, "utun4", sourceFor, interfaceFor); got != "" {
++		t.Fatalf("TUN loop: %s", got)
++	}
++	fail := func(netip.Addr) (netip.Addr, error) { return netip.Addr{}, errors.New("route unavailable") }
++	if got := pinguResolveSystemRoute(dst, "utun4", fail, interfaceFor); got != "" {
++		t.Fatal(got)
++	}
++}
++
++func TestPinguRouteProbeDoesNotSendNetworkTraffic(t *testing.T) {
++	listener, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer listener.Close()
++	// Also verify the OS route probe returns a real source for loopback.
++	source, err := systemRouteSource(netip.MustParseAddr("127.0.0.1"))
++	if err != nil || !source.IsLoopback() {
++		t.Fatalf("source=%s err=%v", source, err)
++	}
++	// UDP connect is not a packet send: connect to our listener with the same
++	// mechanism and verify that it receives nothing until the short deadline.
++	conn, err := net.DialUDP("udp4", nil, listener.LocalAddr().(*net.UDPAddr))
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer conn.Close()
++	listener.SetReadDeadline(time.Now().Add(20 * time.Millisecond))
++	if _, _, err := listener.ReadFromUDP(make([]byte, 1)); err == nil {
++		t.Fatal("route probe sent traffic")
++	}
++}
+diff --git a/listener/sing_tun/pingu_route_other.go b/listener/sing_tun/pingu_route_other.go
+new file mode 100644
+index 0000000..b449473
+--- /dev/null
++++ b/listener/sing_tun/pingu_route_other.go
+@@ -0,0 +1,7 @@
++//go:build !darwin
++
++package sing_tun
++
++import "net/netip"
++
++func pinguSystemRoute(_ netip.Addr, _ string) string { return "" }
+diff --git a/listener/sing_tun/server.go b/listener/sing_tun/server.go
+index 1e9527e..f1969d9 100644
+--- a/listener/sing_tun/server.go
++++ b/listener/sing_tun/server.go
+@@ -609,6 +609,9 @@ type cDialerInterfaceFinder struct {
+ }
+ 
+ func (d *cDialerInterfaceFinder) DefaultInterfaceName(destination netip.Addr) string {
++	if name := pinguSystemRoute(destination, d.tunName); name != "" {
++		return name
++	}
+ 	if netInterface, _ := DefaultInterfaceFinder.ByAddr(destination); netInterface != nil {
+ 		return netInterface.Name
+ 	}

@@ -3,6 +3,7 @@ import { Modal } from "../Modal";
 import Select from "../Select";
 import { t } from "../../lib/i18n";
 import { errorMessage } from "../../lib/network-view";
+import { compactDomainRules } from "../../lib/domain-rules";
 import type { Outbound, Rule, RuleGroup, RuleType } from "../../lib/types";
 
 type Draft = {
@@ -22,10 +23,11 @@ const copy = (group: RuleGroup): Draft =>
   ),
   fakeIp: group.fake_ip_filter.join("\n"),
 });
-const types = ["domain_suffix", "domain", "geosite", "geoip", "ip_cidr"] as const;
+const types = ["domain_suffix", "domain", "domain_set", "geosite", "geoip", "ip_cidr"] as const;
 const labels = {
   domain_suffix: "Domain Suffix",
   domain: "Domain",
+  domain_set: "Domain List",
   geosite: "GeoSite",
   geoip: "GeoIP",
   ip_cidr: "IP CIDR"
@@ -121,6 +123,14 @@ export function RuleGroupEditor({ groups, initialGroupId, onSave, onClose }: Pro
               <button
                 type="button"
                 className="btn"
+                disabled={compactDomainRules(rules).length === rules.length}
+                onClick={() => changeRules(compactDomainRules(rules))}
+              >
+                {t("rules.compact_domains")}
+              </button>
+              <button
+                type="button"
+                className="btn"
                 onClick={() =>
                   changeRules(
                     [
@@ -161,14 +171,30 @@ export function RuleGroupEditor({ groups, initialGroupId, onSave, onClose }: Pro
                           ? [{ value: "ip_is_private", label: "IP Private" }]
                           : [])
                       ]}
-                      onChange={value => changeRule(index, { rule_type: value as RuleType })}
+                      onChange={value => changeRule(index, {
+                        rule_type: value as RuleType,
+                        match_value: value === "domain_set" && rule.rule_type === "domain_suffix"
+                          ? `+.${rule.match_value}` : rule.match_value,
+                      })}
                     />
-                    <input
+                    {rule.rule_type === "domain_set" ? (
+                      <div className="dialog-field-group">
+                        <textarea
+                          aria-label={`${t("rules.rule")} ${index + 1} ${t("rules.match_label")}`}
+                          className="dialog-field"
+                          rows={5}
+                          value={rule.match_value}
+                          onChange={event => changeRule(index, { match_value: event.target.value })}
+                        />
+                        <small>{t("rules.domain_list_hint")}</small>
+                        <small>{rule.match_value.split("\n").filter(line => line.trim()).length} {t("rules.domain_entries")}</small>
+                      </div>
+                    ) : <input
                       aria-label={`${t("rules.rule")} ${index + 1} ${t("rules.match_label")}`}
                       className="dialog-field"
                       value={rule.match_value}
                       onChange={event => changeRule(index, { match_value: event.target.value })}
-                    />
+                    />}
                     <Select
                       label={`${t("rules.rule")} ${index + 1} ${t("rules.outbound")}`}
                       value={rule.outbound}

@@ -6,8 +6,8 @@ const event = (overrides: Partial<ShortcutEvent> = {}): ShortcutEvent => ({
   key: "1", metaKey: true, ctrlKey: false, altKey: false, shiftKey: false, targetIsEditable: false, ...overrides,
 });
 
-test("Command and Control digits navigate all six sections, including inside forms", () => {
-  const paths = ["/", "/route", "/sources", "/routing", "/activity", "/settings"];
+test("Command and Control digits navigate all seven sections, including inside forms", () => {
+  const paths = ["/", "/route", "/sources", "/routing", "/activity", "/settings", "/developer-devices"];
   for (const metaKey of [true, false]) {
     for (const targetIsEditable of [true, false]) {
       paths.forEach((path, index) => assert.deepEqual(resolveShortcut(event({
@@ -31,5 +31,5 @@ test("unmodified keys, Alt, Shift, and unrelated keys are ignored", () => {
     assert.equal(resolveShortcut(event({ key, altKey: true })), null);
     assert.equal(resolveShortcut(event({ key, shiftKey: true })), null);
   }
-  for (const key of ["0", "7", "a", "Escape"]) assert.equal(resolveShortcut(event({ key })), null);
+  for (const key of ["0", "8", "a", "Escape"]) assert.equal(resolveShortcut(event({ key })), null);
 });

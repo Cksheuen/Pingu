@@ -26,6 +26,42 @@ class HandlerStub:
 
 
 class GateTests(unittest.TestCase):
+    def test_mesh_endpoint_auth_body_validation_and_unavailable_service(self):
+        handler = object.__new__(gate.GateHandler)
+        handler.path = gate.PATH_PREFIX + "/control/v1/mesh"
+        handler.send_json = mock.Mock()
+        payload = {"id": "mesh-" + "a" * 32 + "-" + "b" * 32, "action": "enroll"}
+        with tempfile.TemporaryDirectory() as directory:
+            key = pathlib.Path(directory) / "token"
+            key.write_text("k" * 43)
+            with mock.patch.object(gate, "CONTROL_TOKEN_FILE", str(key)), mock.patch.object(gate, "mesh_control") as control, mock.patch.object(gate, "DEVICE_REGISTRY") as devices:
+                def invoke(data=payload, auth=True, extra=None):
+                    raw = json.dumps(data).encode()
+                    handler.headers = Message()
+                    handler.headers["Content-Length"] = str(len(raw))
+                    if auth:
+                        handler.headers["Authorization"] = "Bearer " + "k" * 43
+                    for name, value in (extra or {}).items():
+                        handler.headers[name] = value
+                    handler.rfile = io.BytesIO(raw)
+                    handler.do_POST()
+                    return handler.send_json.call_args.args
+                self.assertEqual(invoke(auth=False)[0], 403)
+                control.assert_not_called()
+                self.assertEqual(handler.rfile.tell(), 0)
+                self.assertEqual(invoke([])[0], 409)
+                self.assertEqual(invoke(extra={"Transfer-Encoding": "chunked"})[0], 409)
+                control.assert_not_called()
+                control.return_value = {"state": "active", "auth_key": "single-use"}
+                self.assertEqual(invoke(), (200, control.return_value))
+                control.assert_called_once_with(payload)
+                control.side_effect = RuntimeError("private credential should not escape")
+                self.assertEqual(invoke(), (503, {"error": "mesh control unavailable"}))
+                control.side_effect = ValueError("revoked identity")
+                self.assertEqual(invoke()[0], 409)
+                devices.provision_managed.assert_not_called()
+                devices.revoke_managed.assert_not_called()
+
     def test_control_api_uses_dedicated_auth_and_idempotent_registry(self):
         with tempfile.TemporaryDirectory() as directory:
             keyfile = pathlib.Path(directory) / "control-token"
@@ -385,6 +421,41 @@ class DeviceCreatePageTests(unittest.TestCase):
         self.assertIn("vless://", body)
         self.assertIn("&amp;", body)
         self.assertNotIn("<script>", body)
+        self.assertIn('/devices/copy.js" defer></script>', body)
+        self.assertNotIn("connections.js", body)
+        self.assertIn('data-copy="general-link"', body)
+        self.assertIn('data-copy="clash-link"', body)
+        self.assertIn('<textarea rows="3" readonly', body)
+        created_csp = handler.send_html.call_args.kwargs["csp"]
+        handler.send_response = mock.Mock()
+        handler.send_header = mock.Mock()
+        handler.end_headers = mock.Mock()
+        handler.wfile = io.BytesIO()
+        handler.send_bytes(201, b"created", "text/html", csp=created_csp)
+        headers = dict(call.args for call in handler.send_header.call_args_list)
+        self.assertIn("script-src 'self'", headers["Content-Security-Policy"])
+        self.assertNotIn("'unsafe-inline'", headers["Content-Security-Policy"].split("script-src")[1].split(";")[0])
+        handler.send_header.reset_mock()
+        handler.send_bytes(200, b"default", "text/html")
+        headers = dict(call.args for call in handler.send_header.call_args_list)
+        self.assertNotIn("script-src", headers["Content-Security-Policy"])
+        self.assertIn("default-src 'none'", headers["Content-Security-Policy"])
+
+    def test_copy_script_requires_management_session(self):
+        handler = object.__new__(gate.GateHandler)
+        handler.headers = Message()
+        handler.path = gate.PATH_PREFIX + "/devices/copy.js"
+        handler.send_text = mock.Mock()
+        sessions = gate.device_access.ManagementSessions(900)
+        with mock.patch.object(gate, "DEVICE_SESSIONS", sessions):
+            handler.do_GET()
+            self.assertEqual(handler.send_text.call_args.args[0], 403)
+            session, _ = sessions.issue()
+            handler.headers["Cookie"] = f"{gate.DEVICE_SESSION_COOKIE}={session}"
+            handler.do_GET()
+            handler.send_text.assert_called_with(
+                200, gate.COPY_SCRIPT, "application/javascript; charset=utf-8"
+            )
 
     def test_malformed_template_does_not_persist_device(self):
         handler, sessions, csrf = self._handler_with_session()

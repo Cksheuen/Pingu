@@ -1,0 +1,31 @@
+[Unit]
+Description=Pingu VPS outbound developer-device peer
+After=network-online.target pingu-mesh.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=pingu-mesh-peer
+Group=pingu-mesh-peer
+RuntimeDirectory=pingu-mesh-peer
+RuntimeDirectoryMode=0700
+StateDirectory=pingu-mesh-peer
+StateDirectoryMode=0700
+UMask=0077
+# A single public readiness record is written by the sidecar. No credentials
+# appear in argv or readiness. Shell redirection truncates stale startup data.
+ExecStart=/bin/sh -c 'exec /usr/local/bin/pingu-mesh -config /etc/pingu-mesh-peer.json > /run/pingu-mesh-peer/ready.json'
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+# tsnet reads interface/route notifications via netlink; no NET_ADMIN granted.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+
+[Install]
+WantedBy=multi-user.target

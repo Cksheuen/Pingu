@@ -84,3 +84,24 @@ credentials. To remove a device's access, use device revocation.
 multi-node subscription generation, storage confidentiality, retry, revocation,
 CSRF, and concurrent delayed provisioning. `pnpm --dir apps/control-plane build` validates the Worker
 bundle with Wrangler. Node-side tests live alongside the existing Gate tests.
+
+## Optional developer-device authorization
+
+Apply `migrations/0002_mesh.sql` before deploying the mesh-capable Worker (including
+when mesh is disabled). Existing devices default to denied. Set `MESH_NODE_ID` to
+an enabled registered VPS only after its optional Headscale service and
+`pingu_mesh.py` adapter are configured. Leaving it unset prevents new grants.
+
+The operator-authenticated `POST /api/devices/:id/mesh` accepts `{ "enabled": true }`
+or `{ "enabled": false }`. This grants network membership only; it does not install
+anything or open device ports. The device separately opts into initialization.
+A permitted active device may POST to its own subscription URL plus `/mesh` to
+obtain a short-lived enrollment key. Browser-origin enrollment is rejected and
+responses are not cached. Treat this URL as a credential.
+
+Disabling mesh journals revocation responsibility before contacting the issuer.
+An unavailable issuer leaves revocation pending; retry disabling (or full device
+revocation) until acknowledged. Full device revocation waits for both mesh and
+proxy issuers. Re-enabling uses a new identity generation, so an old enrollment
+cannot regain access. These APIs are implemented locally; no migration or remote
+service installation is performed by running the tests.

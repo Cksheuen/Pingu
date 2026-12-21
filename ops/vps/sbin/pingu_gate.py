@@ -19,6 +19,17 @@ import urllib.parse
 from http import HTTPStatus
 from pathlib import Path
 
+def mesh_control(data):
+    # Lazy load: ordinary proxy access remains independent of optional mesh.
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "pingu_mesh", Path(__file__).with_name("pingu_mesh.py")
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.control(data)
+
+
 try:
     import pingu_device_access as device_access
 except ImportError:  # pragma: no cover - supports direct local imports in tests
@@ -470,132 +481,552 @@ def read_subscription():
         return ""
 
 
+COPY_CSP = ("default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; "
+            "form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
+
+COPY_SCRIPT = r"""(() => {
+  for (const button of document.querySelectorAll('[data-copy]')) {
+    const input = document.getElementById(button.dataset.copy);
+    let timer;
+    button.disabled = false;
+    button.addEventListener('click', async () => {
+      button.disabled = true;
+      try {
+        await navigator.clipboard.writeText(input.value);
+        clearTimeout(timer);
+        button.textContent = '已复制';
+        timer = setTimeout(() => { button.textContent = '复制'; }, 1500);
+      } catch {
+        input.focus();
+        input.select();
+      } finally { button.disabled = false; }
+    });
+  }
+})();
+"""
+
+
+PAGE_CSS = """
+:root {
+  color-scheme: light dark;
+  --bg: oklch(0.975 0.006 260);
+  --surface: white;
+  --inset: oklch(0.95 0.012 260);
+  --line: oklch(0.78 0.025 255 / 60%);
+  --text: oklch(0.25 0.03 260);
+  --text-2: oklch(0.45 0.035 245);
+  --muted: oklch(0.51 0.035 250);
+  --accent: oklch(0.5 0.19 260);
+  --success: oklch(0.44 0.12 153);
+  --danger: oklch(0.5 0.17 25);
+  --warn: oklch(0.48 0.12 70);
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Segoe UI", sans-serif;
+  color: var(--text);
+  background: var(--bg);
+  font-synthesis: none;
+  font-size: var(--text-base);
+  --text-xs: 12px;
+  --text-sm: 13px;
+  --text-base: 14px;
+  --text-md: 15px;
+  --text-lg: 18px;
+  --text-xl: 22px;
+  --text-2xl: 28px;
+  --radius-sm: 6px;
+  --radius: 10px;
+  --on-accent: white;
+  --qr-bg: white;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: oklch(0.17 0.028 260);
+    --surface: oklch(0.224 0.032 260);
+    --inset: oklch(0.19 0.03 260);
+    --line: oklch(0.39 0.042 255 / 60%);
+    --text: oklch(0.94 0.02 242);
+    --text-2: oklch(0.80 0.035 245);
+    --muted: oklch(0.66 0.035 250);
+    --accent: oklch(0.55 0.19 260);
+    --success: oklch(0.62 0.14 153);
+    --danger: oklch(0.62 0.17 25);
+    --warn: oklch(0.7 0.15 70);
+  }
+}
+
+/* Page frame and brand. */
+* {
+  box-sizing: border-box;
+}
+body {
+  margin: 0;
+}
+a {
+  color: var(--accent);
+  text-decoration: none;
+}
+a:hover {
+  text-decoration: underline;
+}
+p, h1, h2 {
+  margin: 0;
+}
+p {
+  line-height: 1.65;
+}
+.shell {
+  min-height: 100vh;
+}
+.topbar, main, footer {
+  width: min(100%, 960px);
+  margin: auto;
+  padding: 24px;
+}
+.topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  border-bottom: 1px solid var(--line);
+}
+.brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  color: var(--text);
+}
+.brand-mark {
+  width: 32px;
+  height: 32px;
+  display: grid;
+  place-items: center;
+  border-radius: var(--radius-sm);
+  background: var(--accent);
+  color: var(--on-accent);
+  font-weight: 700;
+  flex-shrink: 0;
+}
+.brand strong, .brand small {
+  display: block;
+}
+.brand strong {
+  font-size: 15px;
+}
+.brand small, .eyebrow, .back-link {
+  font-size: 12px;
+  color: var(--text-2);
+}
+.brand small {
+  margin-top: 4px;
+}
+main {
+  display: grid;
+  gap: 24px;
+  padding-top: 32px;
+}
+.stage {
+  min-width: 0;
+}
+.panel {
+  min-width: 0;
+  padding: 24px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--surface);
+}
+.panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+  margin-bottom: 24px;
+}
+.panel h1 {
+  font-size: var(--text-xl);
+  line-height: 1.3;
+  letter-spacing: -.5px;
+}
+.lede {
+  margin-top: 12px;
+  color: var(--text-2);
+  font-size: 14px;
+  line-height: 1.65;
+}
+footer {
+  display: flex;
+  justify-content: space-between;
+  gap: 16px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+/* Forms and actions. */
+button, input, textarea {
+  font: inherit;
+}
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+}
+.gate-form {
+  display: grid;
+  gap: 16px;
+  margin-top: 24px;
+}
+.field {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+.field label {
+  color: var(--text-2);
+  font-size: 14px;
+  font-weight: 600;
+}
+input, textarea {
+  width: 100%;
+  min-width: 0;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  padding: 12px;
+  background: var(--inset);
+  color: var(--text);
+}
+input:hover, textarea:hover {
+  border-color: var(--accent);
+}
+.field-note {
+  color: var(--text-2);
+  font-size: 12px;
+  line-height: 1.5;
+}
+.btn, .connections-table button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 16px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  padding: 10px 16px;
+  background: var(--accent);
+  color: var(--on-accent);
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: filter 120ms;
+}
+.btn:hover, .connections-table button:hover {
+  filter: brightness(1.1);
+  text-decoration: none;
+}
+.btn:disabled, .connections-table button:disabled {
+  opacity: .45;
+  cursor: not-allowed;
+}
+.btn.secondary {
+  color: var(--text-2);
+  background: var(--inset);
+  border-color: var(--line);
+}
+.btn.danger, .connections-table button {
+  color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 14%, var(--surface));
+  border-color: color-mix(in srgb, var(--danger) 28%, transparent);
+}
+
+/* Status and data. */
+.pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 8px;
+  border-radius: 999px;
+  background: color-mix(in srgb, currentColor 14%, transparent);
+  font-size: 12px;
+}
+.pill::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  flex-shrink: 0;
+}
+.pill.success {
+  color: var(--success);
+}
+.pill.warn {
+  color: var(--warn);
+}
+.pill.off {
+  color: var(--muted);
+}
+.pill.danger {
+  color: var(--danger);
+}
+.ip-readout {
+  display: grid;
+  gap: 8px;
+  margin-top: 24px;
+  padding: 16px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--inset);
+}
+.ip-readout span, .result-details span {
+  color: var(--text-2);
+  font-size: 12px;
+}
+code, textarea, .link-field input, .connections-table td {
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.ip-readout code {
+  font-size: 15px;
+}
+.result {
+  display: grid;
+  gap: 16px;
+}
+.result-mark {
+  color: var(--success);
+  font-size: 24px;
+}
+.result-mark.error {
+  color: var(--danger);
+}
+.result-details {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+.result-details div {
+  min-width: 0;
+  padding: 16px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--inset);
+}
+.result-details span, .result-details code {
+  display: block;
+}
+.result-details code {
+  margin-top: 8px;
+  font-size: 13px;
+}
+.subscription {
+  display: grid;
+  gap: 8px;
+  margin-top: 24px;
+}
+.subscription h3 {
+  margin: 0;
+  font-size: 14px;
+}
+textarea {
+  min-height: 0;
+  resize: vertical;
+  font-size: 13px;
+  line-height: 1.55;
+}
+.qr {
+  width: 160px;
+  padding: 16px;
+  background: var(--qr-bg);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+}
+.qr svg {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+/* Connections use the same surface and action tokens as other Gate pages. */
+.connections-panel {
+  min-width: 0;
+}
+.connections-panel > p {
+  color: var(--text-2);
+}
+.connections-controls {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  align-items: center;
+  margin: 24px 0;
+}
+.connections-controls input {
+  flex: 1;
+  min-width: 0;
+}
+.connections-scroll {
+  max-height: 65vh;
+  overflow-y: auto;
+}
+.connections-table {
+  width: 100%;
+  table-layout: fixed;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+.connections-table th, .connections-table td {
+  padding: 12px 8px;
+  border-bottom: 1px solid var(--line);
+  text-align: left;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.connections-table th {
+  position: sticky;
+  top: 0;
+  background: var(--surface);
+  color: var(--text-2);
+  font-weight: 600;
+}
+.connections-table small {
+  display: block;
+  color: var(--text-2);
+  margin-top: 4px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: var(--text-xs);
+}
+.connections-summary {
+  font-size: 15px;
+  margin: 16px 0;
+  font-variant-numeric: tabular-nums;
+}
+.connections-table button {
+  padding: 8px 12px;
+}
+.connections-status {
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.connections-status[data-error=true] {
+  color: var(--danger);
+}
+.connections-empty {
+  padding: 32px;
+  text-align: center;
+  color: var(--muted);
+}
+[hidden] {
+  display: none !important;
+}
+@media (max-width: 700px) {
+  .topbar, main, footer {
+    padding: 24px 16px;
+  }
+  .topbar {
+    flex-wrap: wrap;
+  }
+
+  .panel {
+    padding: 16px;
+  }
+  .panel-head {
+    align-items: flex-start;
+  }
+  .result-details {
+    grid-template-columns: 1fr;
+  }
+  footer {
+    flex-direction: column;
+  }
+  .connections-controls input {
+    flex-basis: 100%;
+  }
+  .connections-table, .connections-table tbody {
+    display: block;
+  }
+  .connections-table thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    clip-path: inset(50%);
+    overflow: hidden;
+  }
+  .connections-table tr {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    border: 1px solid var(--line);
+    border-radius: var(--radius-sm);
+    margin-bottom: 16px;
+    padding: 8px;
+  }
+  .connections-table td {
+    display: block;
+    min-width: 0;
+    border: 0;
+  }
+  .connections-table td::before {
+    content: attr(data-label);
+    display: block;
+    color: var(--text-2);
+    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Segoe UI", sans-serif;
+    margin-bottom: 4px;
+  }
+
+
+
+
+
+
+}
+
+.subscription + .subscription { padding-top: 24px; border-top: 1px solid var(--line); }
+.subscription-row { display: grid; grid-template-columns: 160px minmax(0, 1fr); gap: 24px; align-items: center; }
+.link-field { min-width: 0; display: grid; gap: 8px; }
+.link-field label { font-weight: 600; }
+.copy-field { display: flex; gap: 8px; min-width: 0; }
+.copy-field input { font-family: var(--mono); font-size: var(--text-sm); }
+.copy-field button { flex-shrink: 0; min-width: 80px; }
+.link-field .lede { margin-top: 0; }
+.ip-readout, .result-details div { background: transparent; border: 0; border-radius: 0; padding: 16px 0; border-top: 1px solid var(--line); }
+.connections-footer { display: flex; justify-content: flex-end; margin-top: 16px; }
+.btn.danger, .connections-table button { background: transparent; border-color: transparent; }
+.btn.danger:hover, .connections-table button:hover { background: color-mix(in srgb, var(--danger) 10%, transparent); }
+.connections-table button { font-family: inherit; font-size: var(--text-xs); padding: 4px 8px; }
+@media (max-width: 700px) {
+  .subscription-row { grid-template-columns: minmax(0, 1fr); gap: 16px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    transition: none !important;
+    scroll-behavior: auto !important;
+  }
+}
+"""
+
+
 def html_page(title, body):
     return f"""<!doctype html>
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#0f1420">
+  <meta name="color-scheme" content="light dark">
   <title>{html.escape(title)}</title>
-  <style>
-    :root {{
-      color-scheme: light;
-      --surface-ice: #f7faff;
-      --surface-frost: #eef4fc;
-      --surface-silver: #dde6f3;
-      --ink-graphite: #0f1420;
-      --ink-deep: #161e30;
-      --ink: #1a2233;
-      --ink-muted: #5d6b85;
-      --ink-soft: #93a1bb;
-      --ink-on-dark: #cdd9ee;
-      --ink-on-dark-soft: #7e8db0;
-      --accent-cobalt: #2f6fe4;
-      --accent-cobalt-strong: #1f57c4;
-      --accent-cyan: #4fd6f5;
-      --line: #c8d4e6;
-      --line-arm: #aebfda;
-      --line-dark: #2a3852;
-      --success: #2faa78;
-      --danger: #e2574e;
-      --ease: cubic-bezier(.2,.7,.2,1);
-      font-family: "Avenir Next", "PingFang SC", "Hiragino Sans GB", sans-serif;
-    }}
-    * {{ box-sizing: border-box; }}
-    html {{ min-width: 320px; background: var(--ink-graphite); }}
-    body {{ min-width: 320px; min-height: 100vh; margin: 0; overflow-x: hidden; background: var(--surface-ice); color: var(--ink); }}
-    button, input, textarea {{ font: inherit; }}
-    button:focus-visible, input:focus-visible, textarea:focus-visible, a:focus-visible {{ outline: 3px solid rgba(79,214,245,.55); outline-offset: 3px; }}
-    a {{ color: inherit; text-decoration: none; }}
-    p, h1, h2 {{ margin: 0; }}
-    .shell {{ min-height: 100vh; display: grid; grid-template-rows: auto 1fr auto; }}
-    .topbar {{ min-height: 74px; display: flex; align-items: center; justify-content: space-between; gap: 20px; padding: 0 clamp(20px,5vw,64px); border-bottom: 1px solid var(--line-dark); background: var(--ink-graphite); color: var(--ink-on-dark); }}
-    .brand {{ display: inline-flex; align-items: center; gap: 12px; }}
-    .brand-mark {{ width: 38px; height: 38px; display: grid; place-items: center; border: 1px solid var(--accent-cyan); border-radius: 4px; color: var(--accent-cyan); font-weight: 800; box-shadow: inset 0 0 0 4px var(--ink-deep); }}
-    .brand strong, .brand small {{ display: block; }}
-    .brand strong {{ font-size: 15px; letter-spacing: -.03em; }}
-    .brand small, .tick {{ font-family: "SFMono-Regular", Consolas, monospace; font-size: 9px; letter-spacing: .14em; text-transform: uppercase; }}
-    .brand small {{ margin-top: 3px; color: var(--ink-on-dark-soft); }}
-    .back-link {{ color: var(--ink-on-dark-soft); font-size: 12px; transition: color 140ms ease; }}
-    .back-link:hover {{ color: var(--accent-cyan); }}
-    main {{ position: relative; display: grid; grid-template-columns: minmax(260px,.72fr) minmax(420px,1.28fr); min-height: 620px; overflow: hidden; }}
-    main::before {{ position: absolute; width: 440px; height: 440px; right: -220px; bottom: -250px; border: 1px solid rgba(47,111,228,.16); border-radius: 50%; content: ""; pointer-events: none; }}
-    .intro {{ min-width: 0; display: flex; flex-direction: column; justify-content: center; gap: 24px; padding: clamp(48px,8vw,110px) clamp(24px,6vw,86px); border-right: 1px solid var(--line); background: var(--surface-frost); }}
-    .intro .tick {{ color: var(--accent-cobalt); }}
-    .intro h1 {{ max-width: 8ch; overflow-wrap: anywhere; font-size: clamp(38px,5.6vw,72px); line-height: .98; letter-spacing: -.075em; }}
-    .intro p {{ max-width: 34ch; color: var(--ink-muted); font-size: 15px; line-height: 1.75; }}
-    .energy-rail {{ display: flex; align-items: center; gap: 10px; color: var(--ink-soft); }}
-    .energy-rail::before {{ width: 54px; height: 2px; background: var(--accent-cobalt); content: ""; box-shadow: 22px 0 0 -1px var(--accent-cyan); }}
-    .stage {{ position: relative; min-width: 0; display: grid; place-items: center; padding: clamp(28px,6vw,76px); }}
-    .panel {{ position: relative; min-width: 0; width: min(100%,620px); overflow: hidden; border: 1px solid var(--line-arm); border-radius: 10px; padding: clamp(24px,4vw,42px); background: var(--surface-frost); box-shadow: 0 20px 56px rgba(15,20,32,.12); }}
-    .panel::after {{ position: absolute; top: -1px; right: 24px; width: 72px; height: 2px; background: var(--accent-cobalt); content: ""; }}
-    .panel-head {{ display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 28px; }}
-    .panel-head .tick {{ color: var(--ink-muted); }}
-    .state-pill {{ display: inline-flex; align-items: center; gap: 7px; padding: 5px 8px; border: 1px solid var(--line); border-radius: 4px; background: var(--surface-ice); color: var(--ink-muted); font-family: "SFMono-Regular", Consolas, monospace; font-size: 9px; letter-spacing: .08em; }}
-    .state-pill::before {{ width: 6px; height: 6px; border-radius: 50%; background: var(--accent-cyan); content: ""; box-shadow: 0 0 7px rgba(79,214,245,.7); }}
-    .panel h2 {{ font-size: clamp(27px,4vw,40px); line-height: 1.08; letter-spacing: -.055em; }}
-    .lede {{ margin-top: 12px; color: var(--ink-muted); font-size: 14px; line-height: 1.65; }}
-    .ip-readout {{ display: grid; gap: 7px; margin-top: 28px; padding: 16px; border: 1px solid var(--line); border-radius: 6px; background: var(--ink-deep); color: var(--ink-on-dark); }}
-    .ip-readout span {{ color: var(--ink-on-dark-soft); font-size: 10px; letter-spacing: .09em; text-transform: uppercase; }}
-    .ip-readout code {{ overflow-wrap: anywhere; color: var(--accent-cyan); font-family: "SFMono-Regular", Consolas, monospace; font-size: 15px; }}
-    .gate-form {{ display: grid; gap: 18px; margin-top: 24px; }}
-    .field {{ display: grid; gap: 7px; }}
-    .field label {{ color: var(--ink-muted); font-size: 11px; font-weight: 650; letter-spacing: .07em; text-transform: uppercase; }}
-    input, textarea {{ width: 100%; border: 1px solid var(--line-arm); border-radius: 5px; padding: 12px 13px; background: var(--surface-ice); color: var(--ink); }}
-    input:hover, textarea:hover {{ border-color: var(--accent-cobalt); }}
-    input:focus, textarea:focus {{ border-color: var(--accent-cobalt); outline: 3px solid rgba(79,214,245,.3); }}
-    .field-note {{ color: var(--ink-soft); font-size: 11px; line-height: 1.5; }}
-    .submit {{ min-height: 48px; display: inline-flex; align-items: center; justify-content: space-between; gap: 24px; border: 1px solid var(--accent-cobalt-strong); border-radius: 5px; padding: 11px 16px; background: var(--accent-cobalt); color: #f7faff; font-weight: 700; cursor: pointer; transition: transform 150ms var(--ease), background 150ms ease; }}
-    .submit:hover {{ background: var(--accent-cobalt-strong); transform: translateY(-1px); }}
-    .submit:active {{ transform: translateY(1px); }}
-    .result {{ display: grid; gap: 16px; }}
-    .result-mark {{ width: 58px; height: 58px; display: grid; place-items: center; border: 1px solid var(--success); border-radius: 50%; color: var(--success); font-size: 24px; }}
-    .result-mark.error {{ border-color: var(--danger); color: var(--danger); }}
-    .result-details {{ display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }}
-    .result-details div {{ min-width: 0; padding: 13px; border: 1px solid var(--line); border-radius: 5px; background: var(--surface-ice); }}
-    .result-details span, .result-details code {{ display: block; }}
-    .result-details span {{ color: var(--ink-muted); font-size: 10px; }}
-    .result-details code {{ margin-top: 5px; overflow-wrap: anywhere; color: var(--accent-cobalt-strong); font-family: "SFMono-Regular", Consolas, monospace; font-size: 12px; }}
-    .subscription {{ display: grid; gap: 8px; margin-top: 8px; }}
-    .subscription h3 {{ margin: 0; font-size: 14px; }}
-    textarea {{ min-height: 132px; resize: vertical; font-family: "SFMono-Regular", Consolas, monospace; font-size: 11px; line-height: 1.55; }}
-    footer {{ display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 15px clamp(20px,5vw,64px); border-top: 1px solid var(--line-dark); background: var(--ink-graphite); color: var(--ink-on-dark-soft); font-family: "SFMono-Regular", Consolas, monospace; font-size: 9px; letter-spacing: .1em; text-transform: uppercase; }}
-    @media (max-width: 760px) {{
-      .topbar {{ min-height: 66px; }}
-      .back-link {{ display: none; }}
-      main {{ grid-template-columns: 1fr; }}
-      .intro {{ gap: 16px; padding-block: 42px; border-right: 0; border-bottom: 1px solid var(--line); }}
-      .intro h1 {{ max-width: 12ch; font-size: clamp(34px,11vw,54px); }}
-      .stage {{ padding: 24px 18px 42px; }}
-      .panel {{ padding: 24px 20px; }}
-      .panel-head {{ align-items: flex-start; flex-direction: column; margin-bottom: 22px; }}
-      .state-pill {{ max-width: 100%; white-space: normal; }}
-      .result-details {{ grid-template-columns: 1fr; }}
-      footer {{ align-items: flex-start; flex-direction: column; }}
-    }}
-    @media (prefers-reduced-motion: reduce) {{ *,*::before,*::after {{ animation-duration: .01ms !important; transition-duration: .01ms !important; }} }}
-  </style>
+  <style>{PAGE_CSS}</style>
 </head>
 <body>
   <div class="shell">
     <header class="topbar">
       <a class="brand" href="/" aria-label="返回 pingu 首页">
         <span class="brand-mark" aria-hidden="true">P</span>
-        <span><strong>Pingu Gate</strong><small>network authorization</small></span>
+        <strong>Pingu Gate</strong>
       </a>
       <a class="back-link" href="/">返回服务首页 ↗</a>
     </header>
     <main>
-      <section class="intro">
-        <span class="tick">PRIVATE NETWORK / GATE 01</span>
-        <h1>短期授权，持续可达。</h1>
-        <p>只把当前公网地址加入临时白名单。Pingu 桌面端会在连接前续租，不需要维护固定 IP。</p>
-        <span class="energy-rail tick">LEASE CONTROL</span>
-      </section>
       <section class="stage"><div class="panel">{body}</div></section>
     </main>
-    <footer><span>PINGU / PRIVATE INFRASTRUCTURE</span><span>TLS · SHORT LEASE · NFTABLES</span></footer>
   </div>
 </body>
 </html>"""
@@ -721,6 +1152,11 @@ class GateHandler(http.server.BaseHTTPRequestHandler):
         if parsed.path == PATH_PREFIX + "/devices/connections":
             self.show_connections()
             return
+        if parsed.path == PATH_PREFIX + "/devices/copy.js":
+            if not self.require_device_session():
+                return
+            self.send_text(HTTPStatus.OK, COPY_SCRIPT, "application/javascript; charset=utf-8")
+            return
         if parsed.path in (PATH_PREFIX + "/devices/connections/data", PATH_PREFIX + "/devices/connections.js"):
             if not self.require_device_session():
                 return
@@ -760,8 +1196,8 @@ class GateHandler(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):
         parsed = urllib.parse.urlparse(self.path)
-        if parsed.path == PATH_PREFIX + "/control/v1/devices":
-            self.handle_control_device()
+        if parsed.path in (PATH_PREFIX + "/control/v1/devices", PATH_PREFIX + "/control/v1/mesh"):
+            self.handle_control_device(mesh=parsed.path.endswith("/mesh"))
             return
         if parsed.path == PATH_PREFIX + "/devices/connections/close":
             params = parse_form_body(self)
@@ -794,7 +1230,7 @@ class GateHandler(http.server.BaseHTTPRequestHandler):
             return
         self.handle_allow(parse_form_body(self))
 
-    def handle_control_device(self):
+    def handle_control_device(self, mesh=False):
         # A separate, optional credential grants device provisioning only. It cannot
         # use the operator login, Reality source leases, or Mihomo controller API.
         try:
@@ -812,6 +1248,16 @@ class GateHandler(http.server.BaseHTTPRequestHandler):
             data = json.loads(self.rfile.read(length))
             if not isinstance(data, dict):
                 raise ValueError("invalid body")
+            if mesh:
+                try:
+                    result = mesh_control(data)
+                except (OSError, RuntimeError, subprocess.SubprocessError):
+                    # Optional service may not be installed/configured. Never
+                    # expose credentials, CLI output or private paths in errors.
+                    self.send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "mesh control unavailable"})
+                    return
+                self.send_json(HTTPStatus.OK, result)
+                return
             device_id = str(data.get("id", ""))
             if data.get("action") == "revoke":
                 DEVICE_REGISTRY.revoke_managed(device_id)
@@ -833,8 +1279,8 @@ class GateHandler(http.server.BaseHTTPRequestHandler):
     def show_form(self):
         ip = client_ip_from_headers(self)
         body = f"""
-<div class="panel-head"><span class="tick">AUTHORIZATION / 01</span><span class="state-pill">NETWORK DETECTED</span></div>
-<h2>授权当前网络</h2>
+<div class="panel-head"><span class="pill off">Network detected</span></div>
+<h1>授权当前网络</h1>
 <p class="lede">验证访问凭证后，当前地址会获得一段可自动过期的 Reality 访问租约。</p>
 <div class="ip-readout"><span>检测到的公网 IP</span><code>{html.escape(str(ip))}</code></div>
 <form class="gate-form" method="post" action="{html.escape(PATH_PREFIX)}/allow">
@@ -848,9 +1294,9 @@ class GateHandler(http.server.BaseHTTPRequestHandler):
     <input id="gate-ttl" name="ttl" value="{html.escape(DEFAULT_TTL)}" placeholder="例如 12h 或 7d" required>
     <span class="field-note">Pingu 桌面端使用更短的自动续租；这里适合临时手动授权。</span>
   </div>
-  <button class="submit" type="submit"><span>授权当前设备</span><span aria-hidden="true">→</span></button>
+  <button class="btn" type="submit"><span>授权当前设备</span><span aria-hidden="true">→</span></button>
 </form>
-<a class="submit" style="margin-top:12px" href="{html.escape(PATH_PREFIX)}/devices"><span>管理第三方订阅设备</span><span aria-hidden="true">↗</span></a>
+<a class="btn secondary" style="margin-top:12px" href="{html.escape(PATH_PREFIX)}/devices"><span>管理第三方订阅设备</span><span aria-hidden="true">↗</span></a>
 """
         self.send_html(HTTPStatus.OK, "Pingu Gate", body)
 
@@ -897,8 +1343,8 @@ class GateHandler(http.server.BaseHTTPRequestHandler):
                 HTTPStatus.UNAUTHORIZED,
                 "Unauthorized",
                 """
-<div class="panel-head"><span class="tick">AUTHORIZATION / ERROR</span><span class="state-pill">REQUEST DENIED</span></div>
-<div class="result"><span class="result-mark error" aria-hidden="true">×</span><h2>凭证无效</h2><p class="lede">当前网络没有被加入白名单。请返回并检查一次性访问凭证。</p><a class="submit" href="./"><span>重新授权</span><span aria-hidden="true">←</span></a></div>
+<div class="panel-head"><span class="pill danger">Request denied</span></div>
+<div class="result"><span class="result-mark error" aria-hidden="true">×</span><h1>凭证无效</h1><p class="lede">当前网络没有被加入白名单。请返回并检查一次性访问凭证。</p><a class="btn" href="./"><span>重新授权</span><span aria-hidden="true">←</span></a></div>
 """,
             )
             return
@@ -914,10 +1360,10 @@ class GateHandler(http.server.BaseHTTPRequestHandler):
 <div class="subscription"><h3>客户端订阅</h3><textarea readonly aria-label="客户端订阅">{html.escape(subscription)}</textarea></div>
 """
         body = f"""
-<div class="panel-head"><span class="tick">AUTHORIZATION / COMPLETE</span><span class="state-pill">LEASE ACTIVE</span></div>
+<div class="panel-head"><span class="pill success">Lease active</span></div>
 <div class="result">
   <span class="result-mark" aria-hidden="true">✓</span>
-  <div><h2>当前网络已授权</h2><p class="lede">Reality 白名单已更新。Pingu 会在后续连接中自动续租。</p></div>
+  <div><h1>当前网络已授权</h1><p class="lede">Reality 白名单已更新。Pingu 会在后续连接中自动续租。</p></div>
   <div class="result-details">
     <div><span>授权地址</span><code>{html.escape(element)}</code></div>
     <div><span>有效期</span><code>{html.escape(ttl)}</code></div>
@@ -936,8 +1382,8 @@ class GateHandler(http.server.BaseHTTPRequestHandler):
                 else ""
             )
             body = f"""
-<div class="panel-head"><span class="tick">DEVICE ACCESS / LOGIN</span><span class="state-pill">KEY REQUIRED</span></div>
-<h2>管理第三方设备</h2>
+<div class="panel-head"><span class="pill warn">Key required</span></div>
+<h1>管理第三方设备</h1>
 <p class="lede">输入一次 Gate 访问密钥后，才能创建或撤销专属订阅。密钥不会写入 URL、Cookie 或设备记录。</p>
 {error_block}
 <form class="gate-form" method="post" action="{html.escape(PATH_PREFIX)}/devices/login">
@@ -946,7 +1392,7 @@ class GateHandler(http.server.BaseHTTPRequestHandler):
     <input id="device-access-key" name="token" type="password" autocomplete="one-time-code" required>
     <span class="field-note">认证会话默认持续 {DEVICE_SESSION_TTL // 60} 分钟。</span>
   </div>
-  <button class="submit" type="submit"><span>进入设备管理</span><span aria-hidden="true">→</span></button>
+  <button class="btn" type="submit"><span>进入设备管理</span><span aria-hidden="true">→</span></button>
 </form>
 """
             self.send_html(
@@ -966,7 +1412,7 @@ class GateHandler(http.server.BaseHTTPRequestHandler):
 <form method="post" action="{html.escape(PATH_PREFIX)}/devices/revoke">
   <input type="hidden" name="csrf" value="{html.escape(csrf)}">
   <input type="hidden" name="device_id" value="{html.escape(device['id'])}">
-  <button class="submit" type="submit"><span>撤销</span><span aria-hidden="true">×</span></button>
+  <button class="btn danger" type="submit"><span>撤销</span><span aria-hidden="true">×</span></button>
 </form>"""
             rows.append(
                 f"""<div class="result-details" style="margin-top:12px">
@@ -978,15 +1424,15 @@ class GateHandler(http.server.BaseHTTPRequestHandler):
 </div>{revoke}"""
             )
         body = f"""
-<div class="panel-head"><span class="tick">DEVICE ACCESS / MANAGE</span><span class="state-pill">AUTHENTICATED</span></div>
-<h2>专属订阅设备</h2>
+<div class="panel-head"><span class="pill success">Authenticated</span></div>
+<h1>专属订阅设备</h1>
 <a href="{html.escape(PATH_PREFIX)}/devices/connections">查看 VPS 实时连接 →</a>
 <p class="lede">每台设备使用独立连接路径。创建后的订阅链接和二维码只显示一次；遗失时请撤销并重建。</p>
 <form class="gate-form" method="post" action="{html.escape(PATH_PREFIX)}/devices/create">
   <input type="hidden" name="csrf" value="{html.escape(csrf)}">
   <div class="field"><label for="device-owner">用户</label><input id="device-owner" name="owner" maxlength="80" required></div>
   <div class="field"><label for="device-name">设备名称</label><input id="device-name" name="name" maxlength="80" required></div>
-  <button class="submit" type="submit"><span>创建专属订阅</span><span aria-hidden="true">＋</span></button>
+  <button class="btn" type="submit"><span>创建专属订阅</span><span aria-hidden="true">＋</span></button>
 </form>
 <div class="subscription"><h3>现有设备</h3>{''.join(rows) or '<p class="lede">尚未创建设备。</p>'}</div>
 """
@@ -1052,31 +1498,42 @@ class GateHandler(http.server.BaseHTTPRequestHandler):
             self.send_text(HTTPStatus.INTERNAL_SERVER_ERROR, f"{error}\n")
             return
         body = f"""
-<div class="panel-head"><span class="tick">DEVICE ACCESS / CREATED</span><span class="state-pill">SHOW ONCE</span></div>
-<h2>专属订阅已创建</h2>
+<div class="panel-head"><span class="pill warn">Show once</span></div>
+<h1>专属订阅已创建</h1>
 <p class="lede">用户：{html.escape(record['owner'])} · 设备：{html.escape(record['name'])}。导入后无需再按网络续签 IP。以下内容仅显示本次，请立即保存。</p>
 <div class="subscription">
   <h3>Pingu / 通用客户端订阅链接</h3>
-  <p class="lede">在 Pingu 或支持 HTTPS 订阅的通用客户端中导入，返回原始 VLESS 节点。</p>
-  <textarea readonly aria-label="Pingu 通用订阅链接">{html.escape(general_url)}</textarea>
-  <div style="max-width:280px;padding:16px;background:#fff;border:1px solid var(--line);border-radius:8px">{general_qr}</div>
+  <div class="subscription-row">
+    <div class="qr">{general_qr}</div>
+    <div class="link-field">
+      <label for="general-link">Pingu 通用订阅链接</label>
+      <div class="copy-field"><input id="general-link" readonly aria-label="Pingu 通用订阅链接" value="{html.escape(general_url)}"><button type="button" class="btn secondary" data-copy="general-link" aria-live="polite" disabled>复制</button></div>
+      <p class="lede">在 Pingu 或支持 HTTPS 订阅的通用客户端中导入，返回原始 VLESS 节点。</p>
+    </div>
+  </div>
 </div>
 <div class="subscription">
   <h3>Clash Verge / Mihomo 订阅链接</h3>
-  <p class="lede">在 Clash Verge、Mihomo 或 Clash Meta 中作为订阅 URL 导入，返回 Clash YAML 配置。</p>
-  <textarea readonly aria-label="Clash 订阅链接">{html.escape(clash_url)}</textarea>
-  <div style="max-width:280px;padding:16px;background:#fff;border:1px solid var(--line);border-radius:8px">{clash_qr}</div>
+  <div class="subscription-row">
+    <div class="qr">{clash_qr}</div>
+    <div class="link-field">
+      <label for="clash-link">Clash 订阅链接</label>
+      <div class="copy-field"><input id="clash-link" readonly aria-label="Clash 订阅链接" value="{html.escape(clash_url)}"><button type="button" class="btn secondary" data-copy="clash-link" aria-live="polite" disabled>复制</button></div>
+      <p class="lede">在 Clash Verge、Mihomo 或 Clash Meta 中作为订阅 URL 导入，返回 Clash YAML 配置。</p>
+    </div>
+  </div>
 </div>
 <div class="subscription">
   <h3>VLESS 节点链接（直接粘贴导入）</h3>
   <p class="lede">支持直接粘贴节点链接的客户端可使用此文本，无需打开订阅链接。</p>
-  <textarea readonly aria-label="VLESS 节点链接">{html.escape(node_text)}</textarea>
+  <textarea rows="3" readonly aria-label="VLESS 节点链接">{html.escape(node_text)}</textarea>
 </div>
 <form class="gate-form" method="get" action="{html.escape(PATH_PREFIX)}/devices">
-  <button class="submit" type="submit"><span>返回设备管理</span><span aria-hidden="true">←</span></button>
+  <button class="btn secondary" type="submit"><span>返回设备管理</span><span aria-hidden="true">←</span></button>
 </form>
+<script src="{html.escape(PATH_PREFIX)}/devices/copy.js" defer></script>
 """
-        self.send_html(HTTPStatus.CREATED, "Device Created", body)
+        self.send_html(HTTPStatus.CREATED, "Device Created", body, csp=COPY_CSP)
 
     def handle_device_revoke(self, params):
         if not self.require_device_session(params):
@@ -1133,8 +1590,8 @@ class GateHandler(http.server.BaseHTTPRequestHandler):
                 HTTPStatus.UNAUTHORIZED,
                 "Unauthorized",
                 """
-<div class="panel-head"><span class="tick">SUBSCRIPTION / ERROR</span><span class="state-pill">REQUEST DENIED</span></div>
-<div class="result"><span class="result-mark error" aria-hidden="true">×</span><h2>尚未授权</h2><p class="lede">先为当前网络签发租约，再读取客户端订阅。</p><a class="submit" href="./"><span>前往授权</span><span aria-hidden="true">→</span></a></div>
+<div class="panel-head"><span class="pill danger">Request denied</span></div>
+<div class="result"><span class="result-mark error" aria-hidden="true">×</span><h1>尚未授权</h1><p class="lede">先为当前网络签发租约，再读取客户端订阅。</p><a class="btn" href="./"><span>前往授权</span><span aria-hidden="true">→</span></a></div>
 """,
             )
             return

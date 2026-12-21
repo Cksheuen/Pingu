@@ -131,8 +131,8 @@ if (selected.includes('ui')) {
 for (const name of selected.filter(name => scopes[name].kind === 'python')) {
   run('python3', scopes[name].tests);
 }
-if (selected.includes('runner')) {
-  run(process.execPath, ['--test', ...scopes.runner.tests]);
+for (const name of selected.filter(name => scopes[name].kind === 'node')) {
+  run(process.execPath, ['--test', ...scopes[name].tests]);
 }
 
 // Commit pass stamps once, after every selected phase succeeds. A later failure

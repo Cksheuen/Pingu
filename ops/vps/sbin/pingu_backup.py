@@ -190,8 +190,6 @@ def run_backup(state_dir, remote=None, source_root=None, output_dir=None):
             output_dir or CONFIG["OUTPUT_DIR"],
             source_root or CONFIG["SNAPSHOT_SOURCE_ROOT"],
         )
-    except pingu_snapshot.SnapshotError as exc:
-        return _fail(state, state_dir, "snapshot", exc)
     except Exception as exc:  # never leak unexpected internals verbatim
         return _fail(state, state_dir, "snapshot", exc)
 
@@ -202,7 +200,7 @@ def run_backup(state_dir, remote=None, source_root=None, output_dir=None):
         "sha256": result["sha256"],
         "archive_bytes": os.path.getsize(result["archive_path"]),
         "files_count": sum(
-            1 for e in manifest["entries"] if e.get("type") == "file"
+            1 for e in manifest["entries"] if e["type"] == "file"
         ),
     })
     snap_dir = Path(result["archive_path"]).parent

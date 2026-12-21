@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -9,12 +9,16 @@ use crate::commands::config::AppState;
 use crate::mihomo::process::MihomoProcess;
 use crate::proxy_runtime::NetworkContentCheck;
 use crate::proxy_runtime::{
-    find_available_port, prepare_runtime_generation_with_port, verify_startup_proxy_content,
-    PreparedRuntime,
+    find_available_port, prepare_runtime_generation_with_port,
+    verify_startup_proxy_content, verify_startup_proxy_content_with_cancellation,
+    VerifyAttemptCounts, PreparedRuntime,
 };
 use crate::storage::app_config::AppConfig;
 use crate::system::{MacOsSystemProxyControl, SystemProxyControl};
 use crate::traffic_monitor::{TrafficMonitor, TrafficSample};
+
+pub(crate) mod dns_watch;
+use dns_watch::DnsChangeWatch;
 
 #[derive(Debug, Clone, Default)]
 pub struct RuntimeSnapshot {
@@ -34,6 +38,23 @@ pub struct RuntimeSnapshot {
     pub generation: u64,
     /// Traffic belongs to the same live core across routing revisions.
     pub traffic_generation: u64,
+    /// System DNS upstreams baked into the active TUN config; None in system
+    /// mode or before a TUN generation.
+    pub tun_dns_upstreams: Option<Vec<String>>,
+    /// Whether the root worker enabled the persistent fake-IP store on the
+    /// core it started (reported in its `started` handshake from `mihomo -v`).
+    /// False on every other core, including an unpatched helper build, in
+    /// which case DNS changes only notify.
+    pub fake_ip_continuity: bool,
+}
+
+/// Why a routing reload is requested. The DNS watch uses a distinct origin so
+/// a failed reload never tears the live core down (a queued user disconnect
+/// behind the reload was the source of the earlier bad-fd flood).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReloadOrigin {
+    User,
+    DnsWatch,
 }
 
 struct DrainingCore {
@@ -71,6 +92,12 @@ pub struct ProxyState {
     /// already queued on `operation_lock` must fail fast after acquiring the
     /// lock instead of starting a new mihomo while the app exits.
     shutdown_intent: AtomicBool,
+    /// Number of disconnects waiting for the operation lock. Raised before
+    /// locking so a connect in its retry window cancels promptly; each guard
+    /// is dropped once its disconnect holds the lock. A counter (not a bool)
+    /// keeps two concurrent disconnects correct and a stale increment from
+    /// cancelling a later connect.
+    disconnect_intent: AtomicUsize,
     owns_system_proxy: AtomicBool,
     /// One-shot handoff of the successful connect-time content checks for the
     /// immediately following preflight request. At most 3 s fresh.
@@ -84,6 +111,19 @@ impl Drop for OperationPhase<'_> {
         if let Ok(mut phase) = self.0.phase.lock() {
             *phase = None;
         }
+    }
+}
+
+/// Decrements the pending-disconnect counter when the disconnect has either
+/// acquired the operation lock or abandoned the attempt.
+pub(crate) struct DisconnectIntentGuard<'a> {
+    state: &'a ProxyState,
+}
+impl Drop for DisconnectIntentGuard<'_> {
+    fn drop(&mut self) {
+        self.state
+            .disconnect_intent
+            .fetch_sub(1, Ordering::SeqCst);
     }
 }
 impl ProxyState {
@@ -142,6 +182,7 @@ impl ProxyState {
             listen_port: 2080,
             traffic: TrafficMonitor::new(),
             shutdown_intent: AtomicBool::new(false),
+            disconnect_intent: AtomicUsize::new(0),
             owns_system_proxy: AtomicBool::new(false),
             preflight_handoff: Mutex::new(None),
             phase: Mutex::new(None),
@@ -164,6 +205,7 @@ impl ProxyState {
             listen_port,
             traffic: TrafficMonitor::new(),
             shutdown_intent: AtomicBool::new(false),
+            disconnect_intent: AtomicUsize::new(0),
             owns_system_proxy: AtomicBool::new(false),
             preflight_handoff: Mutex::new(None),
             phase: Mutex::new(None),
@@ -187,6 +229,7 @@ impl ProxyState {
             listen_port,
             traffic: TrafficMonitor::new(),
             shutdown_intent: AtomicBool::new(false),
+            disconnect_intent: AtomicUsize::new(0),
             owns_system_proxy: AtomicBool::new(false),
             preflight_handoff: Mutex::new(None),
             phase: Mutex::new(None),
@@ -209,6 +252,23 @@ impl ProxyState {
 
     fn mark_shutting_down(&self) {
         self.shutdown_intent.store(true, Ordering::SeqCst);
+    }
+
+    /// Raise a pending-disconnect intent before waiting for the operation
+    /// lock. The returned guard drops the count once the disconnect holds the
+    /// lock (or the lock attempt fails), so the intent never outlives it.
+    fn raise_disconnect_intent(&self) -> DisconnectIntentGuard<'_> {
+        self.disconnect_intent.fetch_add(1, Ordering::SeqCst);
+        DisconnectIntentGuard { state: self }
+    }
+
+    /// A disconnect is queued but has not yet acquired the operation lock.
+    pub(crate) fn disconnect_pending(&self) -> bool {
+        self.disconnect_intent.load(Ordering::SeqCst) > 0
+    }
+
+    fn connect_cancelled(&self) -> bool {
+        self.is_shutting_down() || self.disconnect_pending()
     }
 
     /// Latch shutdown intent BEFORE waiting for the operation lock, so an
@@ -302,6 +362,15 @@ impl ProxyState {
     pub fn clear_logs(&self) {
         if let Ok(process) = self.active_process() {
             process.clear_logs();
+        }
+    }
+
+    /// Append a lifecycle/app-level line through the same in-memory ring and
+    /// daily log file as core output. Used for startup visibility, which must
+    /// be present even before a core process exists.
+    pub fn add_app_log(&self, level: &str, message: &str) {
+        if let Ok(process) = self.active_process() {
+            process.add_log(level, message);
         }
     }
 
@@ -646,6 +715,167 @@ pub struct RuntimeLaunch {
     pub group_name: String,
     pub clash_api_port: u16,
     pub listen_port: u16,
+    pub tun_dns_upstreams: Option<Vec<String>>,
+    /// Capability of the core this launch will start; filled from the worker
+    /// handshake after the privileged process starts.
+    pub fake_ip_continuity: bool,
+}
+
+/// Pluggable clock so retry budgets can be driven deterministically in tests.
+pub(crate) trait StartupClock {
+    fn now(&self) -> Instant;
+    fn sleep(&self, duration: Duration);
+}
+
+/// Production clock backed by the monotonic system clock and real sleeps.
+pub(crate) struct RealStartupClock;
+
+impl StartupClock for RealStartupClock {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+    fn sleep(&self, duration: Duration) {
+        std::thread::sleep(duration);
+    }
+}
+
+/// Cap a single attempt's request timeout so one slow controller call can
+/// never consume the whole startup budget.
+const STARTUP_ATTEMPT_TIMEOUT_CAP: Duration = Duration::from_secs(2);
+/// Floor so a zero remaining deadline still makes one real (bounded) attempt.
+const STARTUP_ATTEMPT_TIMEOUT_MIN: Duration = Duration::from_millis(100);
+/// Cancellation is observed at least this often inside a backoff sleep.
+const RETRY_CANCEL_SLICE: Duration = Duration::from_millis(50);
+
+/// Poll a startup step until it succeeds, fails with a non-transient error, or
+/// the deadline expires. The last error is returned on timeout. A zero deadline
+/// gives single-shot behaviour (the first attempt is still made). Each attempt
+/// receives the remaining budget (capped/floored) as its request timeout, so a
+/// request that blocks for its full timeout cannot blow past the deadline plus
+/// one minimum attempt. `cancelled` aborts promptly (disconnect/quit).
+fn retry_until<T>(
+    deadline: Duration,
+    interval: Duration,
+    op: impl FnMut(Duration) -> Result<T, String>,
+    transient: impl Fn(&str) -> bool,
+    cancelled: impl Fn() -> bool,
+) -> Result<T, String> {
+    retry_until_with_clock(
+        &RealStartupClock,
+        deadline,
+        interval,
+        op,
+        transient,
+        cancelled,
+    )
+}
+
+fn retry_until_with_clock<T, C: StartupClock>(
+    clock: &C,
+    deadline: Duration,
+    interval: Duration,
+    mut op: impl FnMut(Duration) -> Result<T, String>,
+    transient: impl Fn(&str) -> bool,
+    cancelled: impl Fn() -> bool,
+) -> Result<T, String> {
+    let started = clock.now();
+    let mut last_error: Option<String> = None;
+    loop {
+        if cancelled() {
+            return Err("Connect cancelled".to_string());
+        }
+        let remaining = deadline.saturating_sub(clock.now().duration_since(started));
+        let timeout = remaining.min(STARTUP_ATTEMPT_TIMEOUT_CAP).max(STARTUP_ATTEMPT_TIMEOUT_MIN);
+        let error = match op(timeout) {
+            Ok(value) => return Ok(value),
+            Err(error) => {
+                if !transient(&error) {
+                    return Err(error);
+                }
+                error
+            }
+        };
+        // A transport timeout on the final sliver must not replace a more
+        // specific transient answer from an earlier attempt.
+        let keep_previous = is_transient_controller_error(&error)
+            && last_error.as_deref().is_some_and(|previous| previous != error);
+        if !keep_previous {
+            last_error = Some(error);
+        }
+        if cancelled() {
+            return Err("Connect cancelled".to_string());
+        }
+        let remaining = deadline.saturating_sub(clock.now().duration_since(started));
+        if remaining.is_zero() {
+            return Err(last_error.expect("at least one transient attempt ran"));
+        }
+        // Back off only for the budget left; slice the wait so disconnect/quit
+        // is observed within RETRY_CANCEL_SLICE rather than after a full sleep.
+        let mut sleep_left = interval.min(remaining);
+        while sleep_left > Duration::ZERO {
+            if cancelled() {
+                return Err("Connect cancelled".to_string());
+            }
+            let slice = sleep_left.min(RETRY_CANCEL_SLICE);
+            clock.sleep(slice);
+            sleep_left = sleep_left.saturating_sub(slice);
+        }
+    }
+}
+
+/// Controller transport failures mean the API is not serving yet; an HTTP
+/// status response is a definite controller answer and must not be retried.
+fn is_transient_controller_error(error: &str) -> bool {
+    error == "Mihomo controller unavailable."
+}
+
+fn is_transient_selection_error(error: &str) -> bool {
+    is_transient_controller_error(error) || error == "Active selection unavailable"
+}
+
+fn is_transient_tun_error(error: &str) -> bool {
+    is_transient_controller_error(error)
+        || error.contains("did not enable its TUN interface")
+        || error.contains("configured TUN interface is missing")
+}
+
+const STARTUP_POLL_INTERVAL: Duration = Duration::from_millis(200);
+const NODE_SELECTION_DEADLINE: Duration = Duration::from_secs(5);
+const TUN_READY_DEADLINE: Duration = Duration::from_secs(8);
+
+/// Per-stage connect timings logged once after every connect attempt.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ConnectTiming {
+    pub prepare_ms: u64,
+    pub core_start_ms: u64,
+    pub ready_ms: u64,
+    pub select_ms: u64,
+    pub tun_ms: u64,
+    pub verify_ms: u64,
+    pub system_proxy_ms: u64,
+    pub total_ms: u64,
+    /// Per-probe verify attempts in egress/Cloudflare/Google order; zero when
+    /// verification never ran.
+    pub verify_attempts: VerifyAttemptCounts,
+}
+
+impl ConnectTiming {
+    pub(crate) fn line(&self) -> String {
+        format!(
+            "Connect timing (ms): prepare={}, core_start={}, ready={}, select={}, tun={}, verify={}, system_proxy={}, total={}, verify_attempts={}/{}/{}",
+            self.prepare_ms,
+            self.core_start_ms,
+            self.ready_ms,
+            self.select_ms,
+            self.tun_ms,
+            self.verify_ms,
+            self.system_proxy_ms,
+            self.total_ms,
+            self.verify_attempts.egress,
+            self.verify_attempts.cloudflare,
+            self.verify_attempts.google
+        )
+    }
 }
 
 pub fn connect_core(app_state: &AppState, proxy_state: &ProxyState) -> Result<(), String> {
@@ -661,6 +891,28 @@ pub fn connect_core(app_state: &AppState, proxy_state: &ProxyState) -> Result<()
     let _phase = proxy_state.operation_phase("connecting");
     cleanup_confirmed_dead_active_runtime(proxy_state)?;
 
+    let mut timing = ConnectTiming::default();
+    let started = Instant::now();
+    let outcome = connect_core_stages(app_state, proxy_state, &mut timing);
+    timing.total_ms = started.elapsed().as_millis() as u64;
+    // One line per attempt, success or failure; never mask the real outcome.
+    // The error line is written on every connect path (startup, tray, UI) so
+    // the persistent log carries the failure reason next to the timing line.
+    if let Ok(process) = proxy_state.active_process() {
+        process.add_log("info", &timing.line());
+        if let Err(error) = &outcome {
+            process.add_log("error", &format!("Connect failed: {error}"));
+        }
+    }
+    outcome
+}
+
+fn connect_core_stages(
+    app_state: &AppState,
+    proxy_state: &ProxyState,
+    timing: &mut ConnectTiming,
+) -> Result<(), String> {
+    let stage_started = Instant::now();
     let gate_config = app_state
         .config
         .lock()
@@ -669,6 +921,7 @@ pub fn connect_core(app_state: &AppState, proxy_state: &ProxyState) -> Result<()
     crate::chain::prepare_gate(&gate_config)
         .map_err(|error| format!("Automatic network access failed: {error}"))?;
     let mut runtime = prepare_runtime_launch(app_state, proxy_state)?;
+    timing.prepare_ms = stage_started.elapsed().as_millis() as u64;
     if let Err(error) = proxy_state.guard_after_lock() {
         return Err(cleanup_unstarted_runtime(&runtime, error));
     }
@@ -678,7 +931,10 @@ pub fn connect_core(app_state: &AppState, proxy_state: &ProxyState) -> Result<()
         .pending_runtime_dir
         .lock()
         .map_err(|error| error.to_string())? = runtime.owned_runtime_dir.clone();
-    if let Err(error) = process.start(runtime.config_path.to_str().ok_or("Invalid path")?) {
+    let stage_started = Instant::now();
+    let start_result = process.start(runtime.config_path.to_str().ok_or("Invalid path")?);
+    timing.core_start_ms = stage_started.elapsed().as_millis() as u64;
+    if let Err(error) = start_result {
         let error = cleanup_unstarted_runtime(&runtime, error);
         if !runtime
             .owned_runtime_dir
@@ -692,9 +948,11 @@ pub fn connect_core(app_state: &AppState, proxy_state: &ProxyState) -> Result<()
         return Err(error);
     }
 
-    if let Err(error) =
-        wait_for_candidate_ready(&process, runtime.listen_port, runtime.clash_api_port)
-    {
+    let stage_started = Instant::now();
+    let ready_result =
+        wait_for_candidate_ready(&process, runtime.listen_port, runtime.clash_api_port);
+    timing.ready_ms = stage_started.elapsed().as_millis() as u64;
+    if let Err(error) = ready_result {
         return Err(cleanup_runtime_failure_locked(
             proxy_state,
             runtime.owned_runtime_dir.as_deref(),
@@ -702,7 +960,25 @@ pub fn connect_core(app_state: &AppState, proxy_state: &ProxyState) -> Result<()
         ));
     }
 
-    if let Err(error) = synchronize_selected_node(&mut runtime) {
+    // The root worker probed the exact bundled core it spawns (`mihomo -v`)
+    // and applied the store mode itself; the `started` handshake carries that
+    // capability. A missing field (old helper) or an unprivileged system-proxy
+    // core reads false, so the DNS watch stays notify-only until the helper is
+    // updated.
+    runtime.fake_ip_continuity = process.privileged_fake_ip_continuity();
+
+    // The controller can answer /configs before /proxies is populated; wait
+    // out that narrow startup window instead of tearing the core down.
+    let stage_started = Instant::now();
+    let select_result = retry_until(
+        NODE_SELECTION_DEADLINE,
+        STARTUP_POLL_INTERVAL,
+        |timeout| synchronize_selected_node_with_timeout(&mut runtime, timeout),
+        is_transient_selection_error,
+        || proxy_state.connect_cancelled(),
+    );
+    timing.select_ms = stage_started.elapsed().as_millis() as u64;
+    if let Err(error) = select_result {
         return Err(cleanup_runtime_failure_locked(
             proxy_state,
             runtime.owned_runtime_dir.as_deref(),
@@ -711,8 +987,29 @@ pub fn connect_core(app_state: &AppState, proxy_state: &ProxyState) -> Result<()
     }
 
     if gate_config.network_mode == crate::system::tun::NetworkMode::Tun {
-        if let Err(error) = crate::system::tun::verify_interface(runtime.clash_api_port) {
-            return Err(cleanup_runtime_failure_locked(proxy_state, runtime.owned_runtime_dir.as_deref(), error));
+        // Mihomo starts its REST API before it applies TUN, so a single check
+        // can observe enable=false and kill a core that is still starting.
+        let stage_started = Instant::now();
+        let tun_result = retry_until(
+            TUN_READY_DEADLINE,
+            STARTUP_POLL_INTERVAL,
+            |timeout| {
+                crate::system::tun::verify_interface_with(
+                    runtime.clash_api_port,
+                    timeout,
+                    crate::system::tun::interface_device_exists,
+                )
+            },
+            is_transient_tun_error,
+            || proxy_state.connect_cancelled(),
+        );
+        timing.tun_ms = stage_started.elapsed().as_millis() as u64;
+        if let Err(error) = tun_result {
+            return Err(cleanup_runtime_failure_locked(
+                proxy_state,
+                runtime.owned_runtime_dir.as_deref(),
+                error,
+            ));
         }
     }
 
@@ -720,28 +1017,57 @@ pub fn connect_core(app_state: &AppState, proxy_state: &ProxyState) -> Result<()
     // Verify proxied content (IP, Cloudflare trace, and Google) before
     // claiming the relay is usable or changing the user's system proxy settings.
     let _verifying = proxy_state.operation_phase("verifying");
-    let verified_checks =
-        match verify_startup_proxy_content(runtime.listen_port).and_then(|checks| {
-            let value: serde_json::Value = serde_json::from_slice(
-                &std::fs::read(&runtime.config_path).map_err(|e| e.to_string())?,
-            )
-            .map_err(|e| e.to_string())?;
-            crate::egress::verify_runtime(&value, runtime.listen_port)?;
-            Ok(checks)
-        }) {
-            Ok(checks) => checks,
-            Err(error) => {
-                return Err(cleanup_runtime_failure_locked(
-                    proxy_state,
-                    runtime.owned_runtime_dir.as_deref(),
-                    format!("VPS content verification failed: {error}"),
-                ))
-            }
-        };
+    let stage_started = Instant::now();
+    let verify_report = match verify_startup_proxy_content_with_cancellation(
+        runtime.listen_port,
+        || proxy_state.connect_cancelled(),
+    ) {
+        Ok(report) => report,
+        Err(failure) => {
+            timing.verify_attempts = failure.attempts;
+            timing.verify_ms = stage_started.elapsed().as_millis() as u64;
+            // A disconnect/quit is a user intent, not a verification fault:
+            // report the plain cancellation through the normal cleanup path.
+            let error = if failure.cancelled {
+                failure.message
+            } else {
+                format!("VPS content verification failed: {}", failure.message)
+            };
+            return Err(cleanup_runtime_failure_locked(
+                proxy_state,
+                runtime.owned_runtime_dir.as_deref(),
+                error,
+            ));
+        }
+    };
+    timing.verify_attempts = verify_report.attempts;
+    let verified_checks = match (|| -> Result<Vec<NetworkContentCheck>, String> {
+        let value: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(&runtime.config_path).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+        crate::egress::verify_runtime(&value, runtime.listen_port)?;
+        Ok(verify_report.checks)
+    })() {
+        Ok(checks) => checks,
+        Err(error) => {
+            timing.verify_ms = stage_started.elapsed().as_millis() as u64;
+            return Err(cleanup_runtime_failure_locked(
+                proxy_state,
+                runtime.owned_runtime_dir.as_deref(),
+                format!("VPS content verification failed: {error}"),
+            ))
+        }
+    };
+    timing.verify_ms = stage_started.elapsed().as_millis() as u64;
 
-    if gate_config.network_mode == crate::system::tun::NetworkMode::System {
+    // TUN does not intercept applications dialing a stale loopback proxy.
+    // Own the verified proxy endpoint in either mode, restoring it on exit.
+    let stage_started = Instant::now();
+    {
         proxy_state.owns_system_proxy.store(true, Ordering::SeqCst);
         if let Err(error) = proxy_state.system_proxy.set(runtime.listen_port) {
+            timing.system_proxy_ms = stage_started.elapsed().as_millis() as u64;
             return Err(cleanup_runtime_failure_locked(
                 proxy_state,
                 runtime.owned_runtime_dir.as_deref(),
@@ -749,6 +1075,7 @@ pub fn connect_core(app_state: &AppState, proxy_state: &ProxyState) -> Result<()
             ));
         }
     }
+    timing.system_proxy_ms = stage_started.elapsed().as_millis() as u64;
 
     if let Err(error) = set_runtime_connected(proxy_state, &runtime, false) {
         return Err(cleanup_runtime_failure_locked(
@@ -787,10 +1114,16 @@ pub fn connect_core(app_state: &AppState, proxy_state: &ProxyState) -> Result<()
 }
 
 pub fn disconnect_core(proxy_state: &ProxyState) -> Result<(), String> {
+    // Raise before blocking on the lock so a connect stuck in startup retries
+    // observes the pending disconnect and cancels. The guard is dropped once
+    // the lock is held; the in-flight connect has then finished (or is about
+    // to release the lock after its cancellation cleanup).
+    let intent = proxy_state.raise_disconnect_intent();
     let _operation = proxy_state
         .operation_lock
         .lock()
         .map_err(|error| format!("Lifecycle lock failed: {error}"))?;
+    drop(intent);
     let _phase = proxy_state.operation_phase("disconnecting");
     disconnect_locked(proxy_state, true)
 }
@@ -846,6 +1179,14 @@ pub fn reload_proxy_if_running(
     app_state: &AppState,
     proxy_state: &ProxyState,
 ) -> Result<(), String> {
+    reload_proxy_if_running_with_origin(app_state, proxy_state, ReloadOrigin::User)
+}
+
+pub(crate) fn reload_proxy_if_running_with_origin(
+    app_state: &AppState,
+    proxy_state: &ProxyState,
+    origin: ReloadOrigin,
+) -> Result<(), String> {
     let _operation = proxy_state
         .operation_lock
         .lock()
@@ -868,13 +1209,100 @@ pub fn reload_proxy_if_running(
     let _phase = proxy_state.operation_phase("switching");
     let runtime = prepare_runtime_launch(app_state, proxy_state)?;
     let previous = proxy_state.runtime_snapshot()?;
-    hot_swap_runtime(proxy_state, runtime, previous)?;
+    hot_swap_runtime(proxy_state, runtime, previous, origin)?;
 
     proxy_state
         .active_process()?
         .add_log("info", "Reloaded verified routing on the existing listener");
 
     Ok(())
+}
+
+/// One DNS-watch tick. The observation runs only after the gate passes, so
+/// system-proxy mode never shells out to `scutil`. The gate owns watcher
+/// resetting so a disconnect/system-mode gap can never leave a stale pending
+/// window that short-circuits the post-reconnect debounce.
+///
+/// On a core without fake-IP continuity the stable set is announced once per
+/// set (the hotfix behaviour) and a one-time per-connect helper-outdated line
+/// is logged; no lock is taken and the controller is never called. On a
+/// capable core the watch schedules a throttled, backoff-aware in-place reload
+/// through `reload`; the caller supplies that closure so the scheduler stays
+/// testable with a counting stub.
+pub(crate) fn poll_tun_dns(
+    proxy_state: &ProxyState,
+    watch: &mut DnsChangeWatch,
+    now: Instant,
+    observe: impl FnOnce() -> Result<Vec<String>, String>,
+    reload: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    // Bind the watch to the connect identity first. A disconnect+reconnect
+    // that completes inside a user phase or one 2 s tick never produces a
+    // stopped observation, so the scope change is the reliable reset signal;
+    // an in-place reload keeps the same scope and leaves watch state alone.
+    let snapshot = proxy_state.runtime_snapshot()?;
+    watch.note_scope(snapshot.controller_scope.as_deref());
+    // A user phase owns the lifecycle right now: skip observation without
+    // touching the watcher so an in-flight user reload keeps its own debounce
+    // state (its scope is unchanged by the reload).
+    if proxy_state.phase().is_some() {
+        return Ok(());
+    }
+    let Some(baseline) = snapshot.tun_dns_upstreams.clone() else {
+        // System-proxy mode (no TUN baseline): drop all watch state.
+        watch.reset();
+        return Ok(());
+    };
+    if !proxy_state.is_running() {
+        // Core stopped: full reset so a reconnect starts a fresh debounce.
+        watch.reset();
+        return Ok(());
+    }
+    let continuity = snapshot.fake_ip_continuity;
+
+    if !continuity && watch.outdated_notice_due() {
+        let _ = proxy_state.active_process().map(|process| {
+            process.add_log(
+                "info",
+                "Network helper core lacks fake-IP continuity; run --update-network-helper to apply DNS changes automatically",
+            )
+        });
+    }
+
+    let observed = observe();
+    match watch.observe(now, Some(&baseline), observed, continuity) {
+        Some(dns_watch::DnsDecision::Notify(_)) => {
+            let _ = proxy_state.active_process().map(|process| {
+                process.add_log("info", "System DNS changed; reconnect to apply")
+            });
+            Ok(())
+        }
+        Some(dns_watch::DnsDecision::Reload(servers)) => {
+            let result = reload();
+            watch.note_attempt(now, &servers, result.is_ok());
+            match result {
+                Ok(()) => {
+                    let _ = proxy_state.active_process().map(|process| {
+                        process.add_log(
+                            "info",
+                            "System DNS changed; routing reloaded without restarting the core",
+                        )
+                    });
+                    Ok(())
+                }
+                Err(error) => {
+                    let _ = proxy_state.active_process().map(|process| {
+                        process.add_log(
+                            "error",
+                            &format!("Automatic DNS reload failed; will back off: {error}"),
+                        )
+                    });
+                    Err(error)
+                }
+            }
+        }
+        None => Ok(()),
+    }
 }
 
 pub fn apply_runtime_config_change<T>(
@@ -945,7 +1373,7 @@ pub fn apply_runtime_config_change<T>(
         let _ = remove_owned_runtime_dir(runtime.owned_runtime_dir.as_deref());
         return Err(LifecycleError::failed("config_save_failed", error, true));
     }
-    if let Err(error) = hot_swap_runtime(proxy_state, runtime, previous) {
+    if let Err(error) = hot_swap_runtime(proxy_state, runtime, previous, ReloadOrigin::User) {
         // Restore the pre-swap config so neither disk nor memory can describe
         // a runtime that never went live. The operation lock is still held, so
         // no other writer raced this swap.
@@ -1054,10 +1482,20 @@ const DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 const DRAIN_POLL_INTERVAL: Duration = Duration::from_millis(500);
 
 fn synchronize_selected_node(runtime: &mut RuntimeLaunch) -> Result<(), String> {
+    synchronize_selected_node_with_timeout(runtime, Duration::from_secs(12))
+}
+
+/// Startup variant whose controller request is bounded by the remaining retry
+/// budget; the reload path keeps the default 12 s timeout.
+fn synchronize_selected_node_with_timeout(
+    runtime: &mut RuntimeLaunch,
+    timeout: Duration,
+) -> Result<(), String> {
     if runtime.node_id == "__chain__" {
         return Ok(());
     }
-    let groups = crate::mihomo::controller::groups(runtime.clash_api_port)?;
+    let groups =
+        crate::mihomo::controller::groups_with_timeout(runtime.clash_api_port, timeout)?;
     let selected = groups
         .iter()
         .find(|g| g.name == "Pingu Proxy")
@@ -1076,8 +1514,9 @@ fn hot_swap_runtime(
     proxy_state: &ProxyState,
     mut runtime: RuntimeLaunch,
     previous: RuntimeSnapshot,
+    origin: ReloadOrigin,
 ) -> Result<(), String> {
-    let result = reload_runtime_in_place(proxy_state, &mut runtime, &previous);
+    let result = reload_runtime_in_place(proxy_state, &mut runtime, &previous, origin);
     let cleanup = remove_owned_runtime_dir(runtime.owned_runtime_dir.as_deref());
     match (result, cleanup) {
         (Err(error), _) => Err(error),
@@ -1095,13 +1534,21 @@ fn reload_runtime_in_place(
     proxy_state: &ProxyState,
     runtime: &mut RuntimeLaunch,
     previous: &RuntimeSnapshot,
+    origin: ReloadOrigin,
 ) -> Result<(), String> {
-    reload_runtime_in_place_with(proxy_state, runtime, previous, verify_startup_proxy_content)
+    reload_runtime_in_place_with(
+        proxy_state,
+        runtime,
+        previous,
+        origin,
+        verify_startup_proxy_content,
+    )
 }
 
 fn rollback_payload(
     payload: &str,
     groups: &[crate::mihomo::controller::StrategyGroup],
+    continuity: bool,
 ) -> Result<String, String> {
     let mut value: serde_json::Value = serde_json::from_str(payload).map_err(|e| e.to_string())?;
     if let Some(configured) = value["proxy-groups"].as_array_mut() {
@@ -1117,13 +1564,32 @@ fn rollback_payload(
             }
         }
     }
+    // The rollback must preserve the store mode the running core was started
+    // with, exactly like the forward payload: a first failed TUN reload must
+    // not roll a persistent pool back to memory (which would stop recording
+    // mappings and recreate the fake-IP mismatch on the next reconnect).
+    if !value["profile"].is_object() {
+        value["profile"] = serde_json::json!({});
+    }
+    value["profile"]["store-selected"] = serde_json::json!(false);
+    value["profile"]["store-fake-ip"] =
+        serde_json::json!(reload_store_fake_ip(continuity, &value));
     serde_json::to_string_pretty(&value).map_err(|e| e.to_string())
+}
+
+/// Whether a reload may keep the persistent fake-IP store: the running core
+/// must support continuity and the payload must actually run TUN. The root
+/// worker is the only path that creates the stable cache, so a system-proxy
+/// core stays memory-only even with a continuity-capable core.
+fn reload_store_fake_ip(continuity: bool, payload: &serde_json::Value) -> bool {
+    continuity && payload["tun"]["enable"] == true
 }
 
 fn reload_runtime_in_place_with(
     proxy_state: &ProxyState,
     runtime: &mut RuntimeLaunch,
     previous: &RuntimeSnapshot,
+    origin: ReloadOrigin,
     verify: impl FnOnce(u16) -> Result<Vec<NetworkContentCheck>, String>,
 ) -> Result<(), String> {
     use crate::mihomo::{controller, private_write};
@@ -1138,12 +1604,28 @@ fn reload_runtime_in_place_with(
     let old_payload = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
     // Ordinary selector PUTs do not rewrite the core startup file. Capture
     // the currently selected groups so rollback cannot resurrect an old node.
-    let old_payload = rollback_payload(&old_payload, &controller::groups(port)?)?;
+    // The rollback copy also keeps the running core's store mode.
+    let old_payload =
+        rollback_payload(&old_payload, &controller::groups(port)?, previous.fake_ip_continuity)?;
     let mut value: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&runtime.config_path).map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())?;
     value["mixed-port"] = serde_json::json!(listen_port);
     value["external-controller"] = serde_json::json!(format!("127.0.0.1:{port}"));
+    // Preserve the running core's fake-IP store mode across the reload so a
+    // reload never flips the pool between memory and the persistent cache. The
+    // persistent store is only enabled by the root TUN worker together with
+    // its stable cache: a system-proxy core starts with store-fake-ip=false
+    // (config_gen) even when the bundled core supports continuity, so the gate
+    // also requires the reloaded payload to enable TUN.
+    if !value["profile"].is_object() {
+        value["profile"] = serde_json::json!({});
+    }
+    value["profile"]["store-selected"] = serde_json::json!(false);
+    value["profile"]["store-fake-ip"] = serde_json::json!(reload_store_fake_ip(
+        previous.fake_ip_continuity,
+        &value
+    ));
     let payload = serde_json::to_string_pretty(&value).map_err(|e| e.to_string())?;
     // Invalidate probes that may overlap even a subsequently rolled-back reload.
     proxy_state.routing_changed(None)?;
@@ -1166,10 +1648,22 @@ fn reload_runtime_in_place_with(
             if let Err(rollback) = controller::reload(port, &old_payload)
                 .and_then(|_| private_write(path, old_payload.as_bytes()))
             {
+                let message = format!("Reload failed: {error}; rollback failed: {rollback}");
+                if origin == ReloadOrigin::DnsWatch {
+                    // A DNS-watch reload must never tear the live core down: a
+                    // user disconnect queued behind the reload was the source
+                    // of the earlier bad-fd flood. Keep the process and
+                    // snapshot intact; the watcher records the failed attempt
+                    // and backs off.
+                    let _ = proxy_state
+                        .active_process()
+                        .map(|process| process.add_log("error", &message));
+                    return Err(message);
+                }
                 return Err(cleanup_runtime_failure_locked(
                     proxy_state,
                     previous.owned_runtime_dir.as_deref(),
-                    format!("Reload failed: {error}; rollback failed: {rollback}"),
+                    message,
                 ));
             }
             return Err(format!("Reload failed; previous routing restored: {error}"));
@@ -1179,6 +1673,9 @@ fn reload_runtime_in_place_with(
     snapshot.running_node_id = Some(runtime.node_id.clone());
     snapshot.running_node_name = Some(runtime.node_name.clone());
     snapshot.running_group_id = Some(runtime.group_id.clone());
+    // The regenerated config re-snapshots system DNS; publish it as the new
+    // baseline so the watcher treats the applied upstreams as unchanged.
+    snapshot.tun_dns_upstreams = runtime.tun_dns_upstreams.clone();
     snapshot.generation = snapshot.generation.saturating_add(1);
     let generation = snapshot.generation;
     drop(snapshot);
@@ -1193,6 +1690,9 @@ fn reload_runtime_in_place_with(
         node_port: runtime.node_port,
         group_id: runtime.group_id.clone(),
         group_name: runtime.group_name.clone(),
+        tun_dns_upstreams: runtime.tun_dns_upstreams.clone(),
+        // Same core throughout an in-place reload; carry its capability.
+        fake_ip_continuity: previous.fake_ip_continuity,
     };
     proxy_state.store_preflight_handoff(&stable_runtime, generation, checks);
     crate::mihomo::rule_cache::refresh_stale(listen_port);
@@ -1320,6 +1820,9 @@ fn runtime_launch_from_prepared(
         group_name: prepared.rule_group.name.clone(),
         clash_api_port: prepared.clash_api_port,
         listen_port: prepared.listen_port,
+        tun_dns_upstreams: prepared.tun_dns_upstreams,
+        // Filled from the worker's started handshake in connect_core_stages.
+        fake_ip_continuity: false,
     };
     if let Err(error) = proxy_state
         .active_process()?
@@ -1357,6 +1860,8 @@ fn set_runtime_connected(
         controller_scope: Some(uuid::Uuid::new_v4().to_string()),
         traffic_generation: generation,
         generation,
+        tun_dns_upstreams: runtime.tun_dns_upstreams.clone(),
+        fake_ip_continuity: runtime.fake_ip_continuity,
     };
     drop(snapshot);
     if let Ok(mut pending) = proxy_state.pending_runtime_dir.lock() {
@@ -1542,3 +2047,6 @@ impl ProxyState {
 
 #[cfg(test)]
 mod perf_stage_tests;
+
+#[cfg(test)]
+mod connect_harness_tests;

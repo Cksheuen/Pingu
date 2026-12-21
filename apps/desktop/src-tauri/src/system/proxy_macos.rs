@@ -1,7 +1,7 @@
 use std::process::Command;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct ProxySettings {
+pub(crate) struct ProxySettings {
     enabled: bool,
     server: String,
     port: Option<u16>,
@@ -9,38 +9,56 @@ struct ProxySettings {
 }
 
 pub fn get_active_network_service() -> Result<String, String> {
-    // Get the default route interface
-    let route_output = Command::new("route")
-        .args(["-n", "get", "default"])
-        .output()
-        .map_err(|e| format!("Failed to run route: {}", e))?;
+    // The route lookup and service-order listing are independent; run them
+    // concurrently instead of paying two serial process latencies.
+    std::thread::scope(|scope| {
+        let route_task = scope.spawn(|| {
+            Command::new("route")
+                .args(["-n", "get", "default"])
+                .output()
+                .map_err(|e| format!("Failed to run route: {}", e))
+        });
+        let order_task = scope.spawn(|| {
+            Command::new("networksetup")
+                .args(["-listnetworkserviceorder"])
+                .output()
+                .map_err(|e| format!("Failed to run networksetup: {}", e))
+        });
 
-    let route_str = String::from_utf8_lossy(&route_output.stdout);
+        let route_output = route_task
+            .join()
+            .unwrap_or_else(|_| Err("route task panicked".to_string()))?;
+        let order_output = order_task
+            .join()
+            .unwrap_or_else(|_| Err("networksetup task panicked".to_string()))?;
 
-    let interface = route_str
+        let route_str = String::from_utf8_lossy(&route_output.stdout);
+        let Some(interface) = parse_default_interface(&route_str) else {
+            return Ok("Wi-Fi".into());
+        };
+
+        let ns_str = String::from_utf8_lossy(&order_output.stdout);
+        Ok(parse_service_for_device(&ns_str, &interface).unwrap_or_else(|| "Wi-Fi".into()))
+    })
+}
+
+/// Extract the `interface: en0` value from `route -n get default` output.
+fn parse_default_interface(route_output: &str) -> Option<String> {
+    route_output
         .lines()
         .find(|line| line.contains("interface:"))
         .and_then(|line| line.split(':').nth(1))
-        .map(|s| s.trim().to_string());
+        .map(|s| s.trim().to_string())
+}
 
-    let interface = match interface {
-        Some(iface) => iface,
-        None => return Ok("Wi-Fi".into()),
-    };
-
-    // Map interface name to network service name
-    let ns_output = Command::new("networksetup")
-        .args(["-listnetworkserviceorder"])
-        .output()
-        .map_err(|e| format!("Failed to run networksetup: {}", e))?;
-
-    let ns_str = String::from_utf8_lossy(&ns_output.stdout);
-
+/// Map a `Device: <interface>` line in `-listnetworkserviceorder` output to the
+/// service name on the preceding `(N) <name>` line.
+fn parse_service_for_device(order_output: &str, interface: &str) -> Option<String> {
     // Parse output: lines like "(Hardware Port: Wi-Fi, Device: en0)"
     // preceded by the service name line like "(1) Wi-Fi"
-    let lines: Vec<&str> = ns_str.lines().collect();
+    let lines: Vec<&str> = order_output.lines().collect();
     for (i, line) in lines.iter().enumerate() {
-        if line.contains(&format!("Device: {}", interface)) {
+        if line.contains(&format!("Device: {interface}")) {
             // The service name is on the previous line
             if i > 0 {
                 let service_line = lines[i - 1];
@@ -48,18 +66,17 @@ pub fn get_active_network_service() -> Result<String, String> {
                 if let Some(pos) = service_line.find(')') {
                     let name = service_line[pos + 1..].trim();
                     if !name.is_empty() {
-                        return Ok(name.to_string());
+                        return Some(name.to_string());
                     }
                 }
             }
         }
     }
-
-    Ok("Wi-Fi".into())
+    None
 }
 
-#[derive(Clone, Copy, Debug)]
-enum Kind {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Kind {
     Http,
     Https,
     Socks,
@@ -91,16 +108,67 @@ struct Lease {
 static LEASE: std::sync::Mutex<Option<Lease>> = std::sync::Mutex::new(None);
 trait ProxyIo {
     fn service(&mut self) -> Result<String, String>;
+    fn unreachable_loopback(&mut self, _settings: &ProxySettings) -> bool { false }
     fn read(&mut self, service: &str, kind: Kind) -> Result<ProxySettings, String>;
     fn write(&mut self, service: &str, kind: Kind, settings: &ProxySettings) -> Result<(), String>;
+    /// Read all three kinds. The default is serial; the real `NetworkSetup`
+    /// overrides this with concurrent reads because the three processes are
+    /// independent.
+    fn read_all(&mut self, service: &str) -> Result<[ProxySettings; 3], String> {
+        Ok([
+            self.read(service, Kind::Http)?,
+            self.read(service, Kind::Https)?,
+            self.read(service, Kind::Socks)?,
+        ])
+    }
 }
+
+/// Run the three independent proxy reads concurrently and join in kind order.
+/// The first error in Http, Https, Socks order wins.
+pub(crate) fn read_proxy_settings_concurrently<F>(
+    read: F,
+) -> Result<[ProxySettings; 3], String>
+where
+    F: Fn(Kind) -> Result<ProxySettings, String> + Sync,
+{
+    std::thread::scope(|scope| {
+        let http = scope.spawn(|| read(Kind::Http));
+        let https = scope.spawn(|| read(Kind::Https));
+        let socks = scope.spawn(|| read(Kind::Socks));
+        Ok([
+            http.join().unwrap_or_else(|_| Err("Proxy settings read task panicked".into()))?,
+            https.join().unwrap_or_else(|_| Err("Proxy settings read task panicked".into()))?,
+            socks.join().unwrap_or_else(|_| Err("Proxy settings read task panicked".into()))?,
+        ])
+    })
+}
+
 struct NetworkSetup;
 impl ProxyIo for NetworkSetup {
+    fn unreachable_loopback(&mut self, settings: &ProxySettings) -> bool {
+        if !settings.enabled || settings.authenticated { return false; }
+        let ip = if settings.server.eq_ignore_ascii_case("localhost") {
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+        } else if let Ok(ip) = settings.server.parse::<std::net::IpAddr>() { ip }
+        else { return false; };
+        let Some(port) = settings.port else { return false; };
+        ip.is_loopback() && std::net::TcpStream::connect_timeout(
+            &std::net::SocketAddr::new(ip, port), std::time::Duration::from_millis(300),
+        ).is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused)
+    }
     fn service(&mut self) -> Result<String, String> {
         get_active_network_service()
     }
     fn read(&mut self, service: &str, kind: Kind) -> Result<ProxySettings, String> {
         parse_proxy_settings(&run_networksetup_output(&[kind.commands().0, service])?)
+    }
+    fn read_all(&mut self, service: &str) -> Result<[ProxySettings; 3], String> {
+        // Each read spawns its own process; use a fresh reader per thread
+        // since `read` takes `&mut self` and `NetworkSetup` holds no state.
+        read_proxy_settings_concurrently(|kind| {
+            let mut reader = NetworkSetup;
+            reader.read(service, kind)
+        })
     }
     fn write(&mut self, service: &str, kind: Kind, settings: &ProxySettings) -> Result<(), String> {
         let (_, set, toggle) = kind.commands();
@@ -134,18 +202,11 @@ pub fn clear_system_proxy() -> Result<(), String> {
         .map_err(|_| "Proxy ownership state unavailable")?;
     release(&mut lease, &mut NetworkSetup)
 }
-fn read_all(io: &mut impl ProxyIo, service: &str) -> Result<[ProxySettings; 3], String> {
-    Ok([
-        io.read(service, Kind::Http)?,
-        io.read(service, Kind::Https)?,
-        io.read(service, Kind::Socks)?,
-    ])
-}
 /// A hot swap updates only settings still held by this process. Never use a
 /// mere "was connected" flag as permission to reclaim another client's proxy.
 fn acquire(state: &mut Option<Lease>, io: &mut impl ProxyIo, port: u16) -> Result<(), String> {
     let service = io.service()?;
-    let prior = read_all(io, &service)?;
+    let prior = io.read_all(&service)?;
     let previous = state.clone();
     if let Some(lease) = &previous {
         if lease.service != service
@@ -168,9 +229,17 @@ fn acquire(state: &mut Option<Lease>, io: &mut impl ProxyIo, port: u16) -> Resul
         port: Some(port),
         authenticated: false,
     };
+    let mut restore = prior.clone();
+    if previous.is_none() {
+        for settings in &mut restore {
+            // A refused loopback listener was already unusable before Pingu.
+            // Keep its address, but do not resurrect it when disconnecting.
+            if io.unreachable_loopback(settings) { settings.enabled = false; }
+        }
+    }
     *state = Some(previous.clone().unwrap_or(Lease {
         service: service.clone(),
-        before: prior.clone(),
+        before: restore,
         owned: std::array::from_fn(|_| None),
     }));
     for (index, kind) in KINDS.iter().copied().enumerate() {

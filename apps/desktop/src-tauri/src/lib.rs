@@ -108,6 +108,17 @@ pub fn run() {
     let app_state = Arc::new(AppState::new(app_config, Arc::clone(&operation_lock)));
     let proxy_state = Arc::new(ProxyState::production_with_lock(operation_lock));
 
+    // The app log is the only persistent diagnostics channel for a launch
+    // that never reaches a core; record startup itself so a `--connect` that
+    // dies before any core line leaves a trace.
+    proxy_state.add_app_log(
+        "info",
+        &format!(
+            "Pingu {} started (connect_on_start={connect_on_start})",
+            env!("CARGO_PKG_VERSION")
+        ),
+    );
+
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_autostart::init(
@@ -124,6 +135,9 @@ pub fn run() {
                 let handle = app.handle().clone();
                 let state = app.state::<Arc<AppState>>().inner().clone();
                 let proxy = app.state::<Arc<ProxyState>>().inner().clone();
+                // The blocking closure owns `proxy`; keep a clone for the
+                // post-await failure log.
+                let log_proxy = Arc::clone(&proxy);
                 tauri::async_runtime::spawn(async move {
                     let result = tauri::async_runtime::spawn_blocking(move || {
                         commands::proxy::connect_core(&state, &proxy)
@@ -131,14 +145,24 @@ pub fn run() {
                     .await;
                     match result {
                         Ok(Ok(())) => {}
-                        Ok(Err(error)) => eprintln!("Pingu startup connection failed: {error}"),
-                        Err(error) => eprintln!("Pingu startup task failed: {error}"),
+                        Ok(Err(error)) => {
+                            // connect_core already persisted `Connect failed:`.
+                            eprintln!("Pingu startup connection failed: {error}");
+                        }
+                        Err(error) => {
+                            eprintln!("Pingu startup task failed: {error}");
+                            log_proxy.add_app_log(
+                                "error",
+                                &format!("Startup connection failed: {error}"),
+                            );
+                        }
                     }
                     let _ = handle.emit("tray-state-changed", ());
                     let _ = tray::rebuild_tray_menu_on_main(handle);
                 });
             }
             let app_handle = app.handle().clone();
+            let dns_handle = app_handle.clone();
             tauri::async_runtime::spawn(async move {
                 let mut interval = tokio::time::interval(std::time::Duration::from_secs(300));
                 interval.tick().await;
@@ -161,6 +185,51 @@ pub fn run() {
                         })
                         .await;
                     }
+                }
+            });
+
+            // Stable system-DNS changes are handled by the pure scheduler in
+            // lifecycle::dns_watch. On a core with fake-IP continuity the
+            // watch debounces 30 s, then performs at most one throttled
+            // in-place reload per 10 minutes (exponential failure backoff);
+            // older helper cores stay notify-only and log the one-time
+            // --update-network-helper advisory. The debouncer lives for the
+            // app lifetime; scutil runs off the async runtime.
+            let dns_watch = Arc::new(Mutex::new(lifecycle::dns_watch::DnsChangeWatch::new()));
+            tauri::async_runtime::spawn(async move {
+                let mut interval = tokio::time::interval(std::time::Duration::from_secs(2));
+                // A long scutil read must not trigger a burst of catch-up polls.
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                interval.tick().await;
+                loop {
+                    interval.tick().await;
+                    let proxy_state = dns_handle.state::<Arc<ProxyState>>().inner().clone();
+                    let app_state = dns_handle.state::<Arc<AppState>>().inner().clone();
+                    let watch = Arc::clone(&dns_watch);
+                    let _ = tauri::async_runtime::spawn_blocking(move || {
+                        let now = std::time::Instant::now();
+                        let Ok(mut watch) = watch.lock() else {
+                            return;
+                        };
+                        // The gate (running TUN baseline, user phase) lives in
+                        // poll_tun_dns so disconnect/system-mode ticks reset the
+                        // watcher and never run scutil. The reload closure is
+                        // invoked only for a continuity-capable core.
+                        let _ = lifecycle::poll_tun_dns(
+                            &proxy_state,
+                            &mut watch,
+                            now,
+                            system::tun::system_upstreams,
+                            || {
+                                lifecycle::reload_proxy_if_running_with_origin(
+                                    &app_state,
+                                    &proxy_state,
+                                    lifecycle::ReloadOrigin::DnsWatch,
+                                )
+                            },
+                        );
+                    })
+                    .await;
                 }
             });
 

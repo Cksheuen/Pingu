@@ -3,6 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
     <title>Pingu · 节点与订阅</title>
     <link rel="stylesheet" href="/style.css" />
     <script type="module" src="/app.js"></script>
@@ -10,24 +11,24 @@
   <body>
     <main>
       <header>
-        <div>
-          <span class="eyebrow">PINGU CONTROL</span>
-          <h1>节点与订阅</h1>
-          <p>一个固定订阅，连接你的多个节点。</p>
-        </div>
+        <div class="brand"><span class="brand-mark" aria-hidden="true">P</span><strong>Pingu Control</strong></div>
         <button id="logout" class="secondary" hidden>退出登录</button>
       </header>
+      <div class="page-heading"><h1>节点与订阅</h1><p>一个固定订阅，连接你的多个节点。</p></div>
       <div id="message" role="status" aria-live="polite"></div>
       <section id="login">
         <h2>管理登录</h2>
         <form id="login-form">
-          <label
-            >管理密码<input
+          <label>
+            管理密码
+            <input
               id="admin-key"
               type="password"
               required
-              autocomplete="current-password" /></label
-          ><button>进入管理</button>
+              autocomplete="current-password"
+            />
+          </label>
+          <button>进入管理</button>
         </form>
         <p class="hint">沿用旧版管理页面的密码，不写入浏览器本地存储。</p>
       </section>
@@ -44,8 +45,9 @@
           </div>
           <div id="nodes"></div>
           <form id="nodes-form" hidden>
-            <label
-              >节点数组<textarea
+            <label>
+              节点数组
+              <textarea
                 id="nodes-json"
                 rows="13"
                 spellcheck="false"
@@ -62,27 +64,34 @@
         <section>
           <h2>分配订阅</h2>
           <form id="device-form" class="inline-form">
-            <label
-              >用户<input
+            <label>
+              用户
+              <input
                 id="owner"
                 required
                 maxlength="80"
-                placeholder="例如：自己" /></label
-            ><label
-              >设备名称<input
+                placeholder="例如：自己"
+              />
+            </label>
+            <label>
+              设备名称
+              <input
                 id="device-name"
                 required
                 maxlength="80"
-                placeholder="例如：MacBook" /></label
-            ><button>创建订阅</button>
+                placeholder="例如：MacBook"
+              />
+            </label>
+            <button>创建订阅</button>
           </form>
           <div id="created" hidden>
-            <label>固定订阅链接<input id="subscription" readonly /></label>
-            <div class="actions">
-              <button id="copy-link" type="button">复制通用链接</button
-              ><button id="copy-clash" type="button" class="secondary">
-                复制 Clash 链接
-              </button>
+            <div class="link-field">
+              <label for="subscription">固定订阅链接</label>
+              <div class="copy-field"><input id="subscription" readonly /><button id="copy-link" aria-live="polite" type="button" class="secondary">复制通用链接</button></div>
+            </div>
+            <div class="link-field">
+              <label for="subscription-clash">Clash 订阅链接</label>
+              <div class="copy-field"><input id="subscription-clash" readonly /><button id="copy-clash" aria-live="polite" type="button" class="secondary">复制 Clash 链接</button></div>
             </div>
             <p class="hint">
               在 Pingu
