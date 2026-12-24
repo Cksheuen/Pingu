@@ -196,7 +196,10 @@ fn ipv6_private_rules_precede_user_cidrs_and_global_fallback() {
     }];
     let out = generate_app_config(&c, &group, &[], 19090, 12080);
     let rules = out["rules"].as_array().unwrap();
-    let custom = rules.iter().position(|r| r == "IP-CIDR,2001:db8::/32,REJECT").unwrap();
+    let custom = rules
+        .iter()
+        .position(|r| r == "IP-CIDR6,2001:db8::/32,REJECT,no-resolve")
+        .unwrap();
     for cidr in ["::1/128", "fc00::/7", "fe80::/10"] {
         let private = rules.iter().position(|r| r == &format!("IP-CIDR6,{cidr},DIRECT,no-resolve")).unwrap();
         assert!(private < custom);
@@ -883,4 +886,86 @@ fn subscription_authorities_stay_real_in_tun_without_exposing_tokens() {
         assert!(!text.contains("secret-token"));
         assert!(!text.contains("disabled.example"));
     }
+}
+
+#[test]
+fn user_ip_cidr_rules_always_emit_no_resolve_for_ipv4_and_ipv6() {
+    let c = AppConfig::default_config();
+    let mut group = c.active_rule_group().unwrap().clone();
+    group.default_strategy = "direct".into();
+    group.rules = vec![
+        Rule {
+            id: "v4".into(),
+            rule_type: "ip_cidr".into(),
+            match_value: "17.0.0.0/8".into(),
+            outbound: "proxy".into(),
+        },
+        Rule {
+            id: "v6".into(),
+            rule_type: "ip_cidr".into(),
+            match_value: "2403:300::/32".into(),
+            outbound: "proxy".into(),
+        },
+    ];
+    let out = try_generate_app_config(&c, &group, &[], 19090, 12080).unwrap();
+    let rules = out["rules"].as_array().unwrap();
+    assert!(rules.contains(&json!("IP-CIDR,17.0.0.0/8,Pingu Proxy,no-resolve")));
+    assert!(rules.contains(&json!("IP-CIDR6,2403:300::/32,Pingu Proxy,no-resolve")));
+}
+
+#[test]
+fn direct_domain_rules_and_fake_ip_filter_bind_local_dns_without_overriding_explicit_policy() {
+    let mut config = AppConfig::default_config();
+    config.network_mode = crate::system::tun::NetworkMode::Tun;
+    let mut group = config.active_rule_group().unwrap().clone();
+    group.default_strategy = "direct".into();
+    group.fake_ip_filter = vec!["+.larkoffice.com".into(), "+.byted.org".into()];
+    group.nameserver_policy = vec![NameServerPolicy {
+        domain_suffix: "+.byted.org".into(),
+        server: "10.199.34.255".into(),
+        servers: vec!["10.199.34.255".into()],
+    }];
+    group.rules = vec![
+        Rule {
+            id: "inner".into(),
+            rule_type: "domain_set".into(),
+            match_value: "+.feishu.cn\n+.larkoffice.com\n+.feishucdn.com".into(),
+            outbound: "direct".into(),
+        },
+        Rule {
+            id: "exact".into(),
+            rule_type: "domain".into(),
+            match_value: "docs.corp.test".into(),
+            outbound: "direct".into(),
+        },
+        Rule {
+            id: "suffix".into(),
+            rule_type: "domain_suffix".into(),
+            match_value: "cdn.corp.test".into(),
+            outbound: "direct".into(),
+        },
+        Rule {
+            id: "proxied".into(),
+            rule_type: "domain_set".into(),
+            match_value: "+.openai.com".into(),
+            outbound: "proxy".into(),
+        },
+    ];
+    let out = try_generate_app_config(&config, &group, &[], 19090, 12080).unwrap();
+    let policy = out["dns"]["nameserver-policy"].as_object().unwrap();
+    // Explicit corporate DNS policy is preserved (not overwritten by fake_ip_filter).
+    assert_eq!(
+        policy["+.byted.org"],
+        json!(["10.199.34.255", "udp://127.0.0.1:53"])
+    );
+    // Direct domain_set, direct domain/suffix, and fake-ip-filter entries use local TUN DNS.
+    assert_eq!(
+        policy["rule-set:pingu-domain-list-0"],
+        json!(["udp://127.0.0.1:53"])
+    );
+    assert_eq!(policy["+.larkoffice.com"], json!(["udp://127.0.0.1:53"]));
+    assert_eq!(policy["docs.corp.test"], json!(["udp://127.0.0.1:53"]));
+    assert_eq!(policy["+.cdn.corp.test"], json!(["udp://127.0.0.1:53"]));
+    // Proxy domain_set is NOT bound to local DNS.
+    assert!(!policy.contains_key("rule-set:pingu-domain-list-3"));
 }

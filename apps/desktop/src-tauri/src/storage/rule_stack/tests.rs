@@ -240,3 +240,11 @@ fn legacy_empty_mode_migrates_to_one_global_fallback_and_is_idempotent() {
     assert!(!config.migrate_rule_stack());
     assert_eq!(serde_json::to_value(&config).unwrap(), before);
 }
+
+#[test]
+fn domain_rule_rejects_url_with_scheme_or_path() {
+    let mut config = AppConfig::default_config();
+    let mut group = config.rule_groups[0].clone();
+    group.rules.push(rule("bad", "domain_suffix", "https://priceai.cc/", "proxy"));
+    assert!(config.update_rule_group(group).is_err());
+}

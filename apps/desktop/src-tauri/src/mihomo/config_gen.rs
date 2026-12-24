@@ -723,6 +723,25 @@ pub fn try_generate_app_config(
         if let Some(filters) = filters.as_array_mut() {
             filters.extend(group.fake_ip_filter.iter().map(|s| json!(s)));
         }
+        // Keep real-IP domains on the local/corporate resolver unless the user
+        // already bound an explicit DNS policy for that entry; otherwise TUN
+        // mode would resolve them via the remote proxy DoH nameserver.
+        for entry in &group.fake_ip_filter {
+            let trimmed = entry.trim();
+            let lower = trimmed.to_ascii_lowercase();
+            if trimmed.is_empty()
+                || lower.starts_with("geosite:")
+                || lower.starts_with("rule-set:")
+                || trimmed.contains('*')
+            {
+                continue;
+            }
+            if let Some(policies) = dns["nameserver-policy"].as_object_mut() {
+                policies
+                    .entry(trimmed.to_string())
+                    .or_insert_with(|| json!(["system"]));
+            }
+        }
     }
     // Private destinations remain direct and local user rules are authoritative over imported rules.
     rules.extend(
@@ -747,11 +766,59 @@ pub fn try_generate_app_config(
                 rule_providers.insert(key.clone(), json!({
                     "type": "inline", "behavior": "domain", "payload": payload
                 }));
+                if rule.outbound == "direct" {
+                    // Resolve direct domain-list entries via the local/corporate
+                    // resolver instead of the proxy DoH fallback. Explicit domain
+                    // policies in `nameserver-policy` still take precedence.
+                    if let Some(policies) = dns["nameserver-policy"].as_object_mut() {
+                        policies
+                            .entry(format!("rule-set:{key}"))
+                            .or_insert_with(|| json!(["system"]));
+                    }
+                }
                 rules.push(format!("RULE-SET,{key},{t}"));
             }
-            "domain" => rules.push(format!("DOMAIN,{},{}", rule.match_value, t)),
-            "domain_suffix" => rules.push(format!("DOMAIN-SUFFIX,{},{}", rule.match_value, t)),
-            "ip_cidr" => rules.push(format!("IP-CIDR,{},{}", rule.match_value, t)),
+            "domain" => {
+                if rule.outbound == "direct" {
+                    let host = rule.match_value.trim();
+                    if !host.is_empty() {
+                        if let Some(policies) = dns["nameserver-policy"].as_object_mut() {
+                            policies
+                                .entry(host.to_string())
+                                .or_insert_with(|| json!(["system"]));
+                        }
+                    }
+                }
+                rules.push(format!("DOMAIN,{},{}", rule.match_value, t));
+            }
+            "domain_suffix" => {
+                if rule.outbound == "direct" {
+                    let suffix = rule
+                        .match_value
+                        .trim()
+                        .trim_start_matches("+.")
+                        .trim_start_matches('.');
+                    if !suffix.is_empty() {
+                        if let Some(policies) = dns["nameserver-policy"].as_object_mut() {
+                            policies
+                                .entry(format!("+.{suffix}"))
+                                .or_insert_with(|| json!(["system"]));
+                        }
+                    }
+                }
+                rules.push(format!("DOMAIN-SUFFIX,{},{}", rule.match_value, t));
+            }
+            "ip_cidr" => {
+                // Always emit `no-resolve` so CIDR rules only match literal IP
+                // connections and never force remote proxy DNS resolution for
+                // every unmatched domain falling through to MATCH,DIRECT.
+                let kind = if rule.match_value.contains(':') {
+                    "IP-CIDR6"
+                } else {
+                    "IP-CIDR"
+                };
+                rules.push(format!("{kind},{},{},no-resolve", rule.match_value, t));
+            }
             "geosite" | "geoip" => {
                 let value = &rule.match_value;
                 if !value.is_empty()

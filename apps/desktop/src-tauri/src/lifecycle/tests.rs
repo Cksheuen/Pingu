@@ -2109,3 +2109,78 @@ fn tun_reload_rollback_keeps_persistent_store_mode() {
     assert_eq!(on_disk["tun"]["enable"], serde_json::json!(true));
 }
 
+#[test]
+fn dns_watch_reload_commits_local_dns_even_when_proxy_verify_fails() {
+    let root = TestDir::new();
+    let original_path = root.path().join("original.json");
+    let candidate_path = root.path().join("candidate.json");
+    let original = serde_json::json!({
+        "mixed-port": 2080,
+        "tun": {"enable": false},
+        "dns": {"direct-nameserver": ["udp://192.0.2.53:53"]},
+        "proxy-groups": [{"name": "Pingu Proxy", "type": "select", "default-selected": "A"}]
+    });
+    let candidate = serde_json::json!({
+        "tun": {"enable": false},
+        "dns": {"direct-nameserver": ["udp://198.51.100.7:53"]}
+    });
+    std::fs::write(&original_path, serde_json::to_vec_pretty(&original).unwrap()).unwrap();
+    std::fs::write(&candidate_path, serde_json::to_vec_pretty(&candidate).unwrap()).unwrap();
+
+    let mut mock = payload_mock();
+    let state = ProxyState::new(
+        MihomoProcess::new(),
+        Arc::new(RecordingSystemProxy::default()),
+        2080,
+    );
+    let previous = RuntimeSnapshot {
+        listen_port: Some(2080),
+        clash_api_port: Some(mock.port),
+        config_path: Some(original_path.clone()),
+        generation: 5,
+        fake_ip_continuity: true,
+        tun_dns_upstreams: Some(vec!["udp://192.0.2.53:53".to_owned()]),
+        ..RuntimeSnapshot::default()
+    };
+    *state.runtime.lock().unwrap() = previous.clone();
+    let mut runtime = RuntimeLaunch {
+        config_path: candidate_path,
+        owned_runtime_dir: None,
+        node_id: "__chain__".into(),
+        node_name: "chain".into(),
+        node_address: String::new(),
+        node_port: 0,
+        group_id: "g".into(),
+        group_name: "G".into(),
+        clash_api_port: 9091,
+        listen_port: 2081,
+        tun_dns_upstreams: Some(vec!["udp://198.51.100.7:53".to_owned()]),
+        fake_ip_continuity: true,
+    };
+
+    // Simulate a broken/slow remote proxy exit during a network DNS switch:
+    // DNS reload must still commit the new local upstreams instead of rolling
+    // back to the previous network's unreachable DNS.
+    reload_runtime_in_place_with(
+        &state,
+        &mut runtime,
+        &previous,
+        ReloadOrigin::DnsWatch,
+        |_| Err("Failed to verify proxy egress: tls connection init".into()),
+    )
+    .unwrap();
+
+    drop(mock.join.take().unwrap().join());
+    let snapshot = state.runtime_snapshot().unwrap();
+    assert_eq!(
+        snapshot.tun_dns_upstreams,
+        Some(vec!["udp://198.51.100.7:53".to_owned()])
+    );
+    let on_disk: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&original_path).unwrap()).unwrap();
+    assert_eq!(
+        on_disk["dns"]["direct-nameserver"],
+        serde_json::json!(["udp://198.51.100.7:53"])
+    );
+}
+

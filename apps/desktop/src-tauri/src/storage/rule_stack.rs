@@ -70,7 +70,11 @@ impl AppConfig {
                 return Err("Rule match cannot be empty or contain commas/whitespace".into());
             }
             match rule.rule_type.as_str() {
-                "domain" | "domain_suffix" => {}
+                "domain" | "domain_suffix" => {
+                    if rule.match_value.contains("://") || rule.match_value.contains('/') {
+                        return Err("Domain rule must be a hostname, not a URL".into());
+                    }
+                }
                 "geosite" | "geoip" => {
                     if !rule
                         .match_value

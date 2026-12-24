@@ -1632,8 +1632,16 @@ fn reload_runtime_in_place_with(
     let applied = (|| {
         controller::reload(port, &payload)?;
         if value["tun"]["enable"] == true { crate::system::tun::verify_interface(port)?; }
-        let checks = verify(listen_port)?;
-        crate::egress::verify_runtime(&value, listen_port)?;
+        let checks = if origin == ReloadOrigin::DnsWatch {
+            // A DNS-watch reload only updates the local DNS upstreams after an
+            // OS network switch. Do not roll back to the previous network's
+            // stale DNS servers if the remote proxy exit is transiently slow.
+            Vec::new()
+        } else {
+            let checks = verify(listen_port)?;
+            crate::egress::verify_runtime(&value, listen_port)?;
+            checks
+        };
         runtime.clash_api_port = port;
         runtime.listen_port = listen_port;
         synchronize_selected_node(runtime)?;
@@ -1694,7 +1702,9 @@ fn reload_runtime_in_place_with(
         // Same core throughout an in-place reload; carry its capability.
         fake_ip_continuity: previous.fake_ip_continuity,
     };
-    proxy_state.store_preflight_handoff(&stable_runtime, generation, checks);
+    if !checks.is_empty() {
+        proxy_state.store_preflight_handoff(&stable_runtime, generation, checks);
+    }
     crate::mihomo::rule_cache::refresh_stale(listen_port);
     Ok(())
 }
